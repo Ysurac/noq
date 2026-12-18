@@ -7168,6 +7168,7 @@ impl Connection {
         PathView {
             id: path_id,
             status: data.local_status(),
+            remote_status: data.remote_status(),
             usable,
             can_send: usable
                 && data.in_flight.bytes + u64::from(data.current_mtu()) <= data.congestion.window(),

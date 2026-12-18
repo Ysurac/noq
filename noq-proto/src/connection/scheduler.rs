@@ -29,6 +29,8 @@ pub struct PathView {
     pub id: PathId,
     /// Our status for the path
     pub status: PathStatus,
+    /// The status the peer set for the path, if it set one
+    pub remote_status: Option<PathStatus>,
     /// Validated, not abandoned, with a connection ID of the peer
     pub usable: bool,
     /// Usable, with room for a full-size packet in the congestion window
