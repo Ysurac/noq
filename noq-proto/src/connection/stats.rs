@@ -217,6 +217,10 @@ impl core::fmt::Debug for FrameStats {
 pub struct PathStats {
     /// Current best estimate of this connection's latency (round-trip-time).
     pub rtt: Duration,
+    /// Smallest round-trip time seen on this path.
+    pub min_rtt: Duration,
+    /// Bytes sent on this path and not yet acknowledged or declared lost.
+    pub in_flight: u64,
     /// Statistics about datagrams and bytes sent on this path.
     pub udp_tx: UdpStats,
     /// Statistics about datagrams and bytes received on this path.
@@ -327,6 +331,8 @@ impl core::ops::Add<PathStats> for ConnectionStats {
         // rtt, cwnd and current_mtu fields.
         let PathStats {
             rtt: _,
+            min_rtt: _,
+            in_flight: _,
             udp_tx,
             udp_rx,
             frame_tx,
@@ -365,6 +371,8 @@ impl core::ops::AddAssign<PathStats> for ConnectionStats {
         // rtt, cwnd and current_mtu fields.
         let PathStats {
             rtt: _,
+            min_rtt: _,
+            in_flight: _,
             udp_tx: path_udp_tx,
             udp_rx: path_udp_rx,
             frame_tx: path_frame_tx,
