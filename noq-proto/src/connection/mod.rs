@@ -269,6 +269,8 @@ pub struct Connection {
     reinject_queue: Vec<(PathId, frame::StreamMeta)>,
     /// The path that took copies in the current [`Self::poll_transmit_on_path`]
     reinjected_on: Option<PathId>,
+    /// The last [`Self::reset_idle_timeout`]: packets of one receive batch share `now`
+    idle_reset_at: Option<(Instant, SpaceKind, PathId)>,
     /// The scheduler's view of the paths, kept to reuse its allocation
     path_views: Vec<PathView>,
     /// Path level statistics.
@@ -445,6 +447,7 @@ impl Connection {
             reinjection: None,
             reinject_queue: Vec::new(),
             reinjected_on: None,
+            idle_reset_at: None,
             path_views: Vec::new(),
             config,
             remote_cids: FxHashMap::from_iter([(PathId::ZERO, CidQueue::new(remote_cid))]),
@@ -4039,6 +4042,12 @@ impl Connection {
     /// Without multipath there is only the connection-wide idle timeout. When multipath is
     /// enabled there is an additional per-path idle timeout.
     fn reset_idle_timeout(&mut self, now: Instant, space: SpaceKind, path_id: PathId) {
+        // A repeat for the same instant, space and path sets the same deadlines (up to a PTO
+        // change within the batch, which the next batch picks up).
+        if self.idle_reset_at == Some((now, space, path_id)) && !self.state.is_closed() {
+            return;
+        }
+        self.idle_reset_at = Some((now, space, path_id));
         // First reset the global idle timeout.
         if let Some(timeout) = self.idle_timeout {
             if self.state.is_closed() {

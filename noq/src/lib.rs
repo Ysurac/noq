@@ -66,9 +66,9 @@ pub use proto::{
     ConnectionIdGenerator, ConnectionStats, DatagramScheduler, DecryptedInitial, Dir, EcnCodepoint,
     EndpointConfig, FourTuple, FrameStats, FrameType, IdleTimeout, InvalidCid, MtuDiscoveryConfig,
     NetworkChangeHint, NoneTokenLog, NoneTokenStore, PathError, PathEvent, PathId, PathStats,
-    PathStatus, PathView, Reinjection, ServerConfig, SetPathStatusError, Side, StdSystemTime, StreamAffinity,
-    StreamId, TimeSource, TokenLog, TokenMemoryCache, TokenReuseError, TokenStore, Transmit,
-    TransportConfig, TransportErrorCode, UdpStats, ValidationTokenConfig, VarInt,
+    PathStatus, PathView, Reinjection, ServerConfig, SetPathStatusError, Side, StdSystemTime,
+    StreamAffinity, StreamId, TimeSource, TokenLog, TokenMemoryCache, TokenReuseError, TokenStore,
+    Transmit, TransportConfig, TransportErrorCode, UdpStats, ValidationTokenConfig, VarInt,
     VarIntBoundsExceeded, congestion, crypto,
 };
 #[cfg(feature = "qlog")]
@@ -107,6 +107,8 @@ enum ConnectionEvent {
         reason: bytes::Bytes,
     },
     Proto(proto::ConnectionEvent),
+    /// Consecutive datagram events from one receive call
+    ProtoBatch(Vec<proto::ConnectionEvent>),
     Rebind(Pin<Box<dyn UdpSender>>),
     LocalAddressChanged(Option<Arc<dyn NetworkChangeHint + Sync + Send>>),
 }

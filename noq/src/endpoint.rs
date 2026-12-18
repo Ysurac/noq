@@ -974,6 +974,8 @@ impl RecvState {
                     for (meta, buf) in metas.iter().zip(iovs.iter()).take(msgs) {
                         self.datagrams.extend_from_slice(&buf[..meta.len]);
                     }
+                    // Consecutive datagrams for one connection go over its channel at once.
+                    let mut batch: Option<(ConnectionHandle, Vec<proto::ConnectionEvent>)> = None;
                     for meta in metas.iter().take(msgs) {
                         let mut data = self.datagrams.split_to(meta.len);
                         while !data.is_empty() {
@@ -997,15 +999,17 @@ impl RecvState {
                                     }
                                 }
                                 Some(DatagramEvent::ConnectionEvent(handle, event)) => {
-                                    // Ignoring errors from dropped connections that haven't yet
-                                    // been cleaned up
                                     received_connection_packet = true;
-                                    let _ = self
-                                        .connections
-                                        .senders
-                                        .get_mut(&handle)
-                                        .unwrap()
-                                        .send(ConnectionEvent::Proto(event));
+                                    match &mut batch {
+                                        Some((h, events)) if *h == handle => events.push(event),
+                                        _ => {
+                                            flush_batch(
+                                                &mut self.connections.senders,
+                                                batch.take(),
+                                            );
+                                            batch = Some((handle, vec![event]));
+                                        }
+                                    }
                                 }
                                 Some(DatagramEvent::Response(transmit)) => {
                                     respond(transmit, &response_buffer, sender);
@@ -1014,6 +1018,7 @@ impl RecvState {
                             }
                         }
                     }
+                    flush_batch(&mut self.connections.senders, batch);
                 }
                 Poll::Pending => {
                     return Ok(PollProgress {
@@ -1045,6 +1050,26 @@ impl RecvState {
             }
         }
     }
+}
+
+/// Sends a batch of datagram events to its connection.
+///
+/// Errors from dropped connections that haven't yet been cleaned up are ignored.
+fn flush_batch(
+    senders: &mut FxHashMap<ConnectionHandle, mpsc::UnboundedSender<ConnectionEvent>>,
+    batch: Option<(ConnectionHandle, Vec<proto::ConnectionEvent>)>,
+) {
+    let Some((handle, mut events)) = batch else {
+        return;
+    };
+    let Some(sender) = senders.get_mut(&handle) else {
+        return;
+    };
+    let event = match events.len() {
+        1 => ConnectionEvent::Proto(events.pop().expect("one event")),
+        _ => ConnectionEvent::ProtoBatch(events),
+    };
+    let _ = sender.send(event);
 }
 
 impl fmt::Debug for RecvState {
