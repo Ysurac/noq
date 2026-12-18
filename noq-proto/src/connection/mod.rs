@@ -7216,6 +7216,10 @@ impl Connection {
 
     /// Queues the stream frames of the in-flight packets to copy: those past the deadline,
     /// or with `all` every one. Each packet is looked at once. Returns whether it queued any.
+    ///
+    /// shortcut: xquic also reinjects right after sending on a path of a lower perf class;
+    /// noq has no perf classes, so only the deadline and idle triggers exist. Upgrade with
+    /// path perf classes in the datagram scheduler.
     fn collect_reinjections(&mut self, now: Instant, all: bool) -> bool {
         let usable = |id: &PathId, p: &PathState| {
             self.remote_cids.contains_key(id)
