@@ -1667,10 +1667,14 @@ impl State {
         let now = self.runtime.now();
         let mut transmits = 0;
 
+        // A GSO batch must stay within one 64 KiB UDP payload.
+        let by_bytes = NonZeroUsize::new(GSO_MAX_BYTES / usize::from(self.inner.current_mtu()))
+            .unwrap_or(NonZeroUsize::MIN);
         let max_datagrams = self
             .sender
             .max_transmit_segments()
-            .min(MAX_TRANSMIT_SEGMENTS);
+            .min(MAX_TRANSMIT_SEGMENTS)
+            .min(by_bytes);
 
         loop {
             // Retry the last transmit, or get a new one.
@@ -2073,11 +2077,19 @@ pub enum SendDatagramError {
 ///
 /// This limits the amount of CPU resources consumed by datagram generation,
 /// and allows other tasks (like receiving ACKs) to run in between.
-const MAX_TRANSMIT_DATAGRAMS: usize = 20;
+///
+/// Raised from 20 for VPN-style bulk datagram traffic: each yield costs a wakeup.
+const MAX_TRANSMIT_DATAGRAMS: usize = 128;
 
 /// The maximum amount of datagrams that are sent in a single transmit
 ///
 /// This can be lower than the maximum platform capabilities, to avoid excessive
 /// memory allocations when calling `poll_transmit()`. Benchmarks have shown
 /// that numbers around 10 are a good compromise.
-const MAX_TRANSMIT_SEGMENTS: NonZeroUsize = NonZeroUsize::new(10).expect("known");
+///
+/// Raised to 44 (one 64 KiB batch of 1400-byte packets) for bulk datagram traffic,
+/// where each `sendmsg` is the dominant cost; [`GSO_MAX_BYTES`] bounds larger MTUs.
+const MAX_TRANSMIT_SEGMENTS: NonZeroUsize = NonZeroUsize::new(44).expect("known");
+
+/// Largest UDP payload a GSO batch may add up to
+const GSO_MAX_BYTES: usize = 65000;
