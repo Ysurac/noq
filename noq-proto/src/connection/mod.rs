@@ -5811,11 +5811,18 @@ impl Connection {
                     next_challenge,
                     qlog,
                 );
+                let backup = path.data.local_status() == PathStatus::Backup;
+                let mut announce = false;
                 let pns = self.spaces[SpaceKind::Data].for_path(path_id);
                 if !matches!(pns.open_status, OpenStatus::Informed) {
                     if is_multipath_negotiated {
                         self.events
                             .push_back(Event::Path(PathEvent::Established { id: path_id }));
+                        // The status queued with the first PATH_CHALLENGE can travel on a
+                        // faster path and reach the peer before this path exists there,
+                        // which drops it as for an unknown path: announce a Backup status
+                        // again now that the peer answered on the path.
+                        announce = backup;
                     }
                     pns.open_status = OpenStatus::Informed;
                     if let Some(observed) = path.data.last_observed_addr_report.as_ref() {
@@ -5824,6 +5831,12 @@ impl Connection {
                             addr: observed.socket_addr(),
                         }));
                     }
+                }
+                if announce {
+                    self.spaces[SpaceId::Data]
+                        .pending
+                        .path_status
+                        .insert(path_id);
                 }
                 if let Some((_, ref mut prev)) = path.prev {
                     // If an on-path response was received while there is a

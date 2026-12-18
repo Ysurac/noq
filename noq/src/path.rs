@@ -164,6 +164,14 @@ impl Path {
             .path_status(self.id())
     }
 
+    /// The [`PathStatus`] the peer last announced for this path, if any.
+    pub fn remote_status(&self) -> Option<PathStatus> {
+        self.conn
+            .lock_without_waking("remote path status")
+            .inner
+            .remote_path_status(self.id())
+    }
+
     /// Sets the [`PathStatus`] of this path.
     ///
     /// Returns the previous status of the path.
