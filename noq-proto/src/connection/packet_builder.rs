@@ -331,7 +331,10 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
                     },
                 )
             }
-            conn.set_loss_detection_timer(now, path_id);
+            if conn.loss_timer_sent_at != Some((now, path_id)) {
+                conn.set_loss_detection_timer(now, path_id);
+                conn.loss_timer_sent_at = Some((now, path_id));
+            }
             conn.path_data_mut(path_id).pacing.on_transmit(size);
         }
     }

@@ -271,6 +271,9 @@ pub struct Connection {
     reinjected_on: Option<PathId>,
     /// The last [`Self::reset_idle_timeout`]: packets of one receive batch share `now`
     idle_reset_at: Option<(Instant, SpaceKind, PathId)>,
+    /// Set by a sent packet's [`Self::set_loss_detection_timer`], cleared by any other call:
+    /// the packets of one transmit share `now` and arm the same deadline
+    loss_timer_sent_at: Option<(Instant, PathId)>,
     /// The scheduler's view of the paths, kept to reuse its allocation
     path_views: Vec<PathView>,
     /// Path level statistics.
@@ -448,6 +451,7 @@ impl Connection {
             reinject_queue: Vec::new(),
             reinjected_on: None,
             idle_reset_at: None,
+            loss_timer_sent_at: None,
             path_views: Vec::new(),
             config,
             remote_cids: FxHashMap::from_iter([(PathId::ZERO, CidQueue::new(remote_cid))]),
@@ -3884,6 +3888,7 @@ impl Connection {
     ///
     /// See [`Connection::on_loss_detection_timeout`] for details.
     fn set_loss_detection_timer(&mut self, now: Instant, path_id: PathId) {
+        self.loss_timer_sent_at = None;
         if self.state.is_closed() {
             // No loss detection takes place on closed connections, and `close_common` already
             // stopped time timer. Ensure we don't restart it inadvertently, e.g. in response to a
