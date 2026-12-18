@@ -1452,6 +1452,65 @@ fn pinned_datagram_overrides_backup_status() -> TestResult {
     Ok(())
 }
 
+/// Sends datagrams starting with `b'B'` on the backup path, the others on path 0
+#[derive(Debug)]
+struct ByFirstByte;
+
+impl crate::DatagramScheduler for ByFirstByte {
+    fn pick(
+        &mut self,
+        _now: crate::Instant,
+        paths: &[crate::PathView],
+        d: &[u8],
+    ) -> Option<PathId> {
+        let want = match d.first() {
+            Some(b'B') => PathStatus::Backup,
+            _ => PathStatus::Available,
+        };
+        paths
+            .iter()
+            .find(|p| p.usable && p.status == want)
+            .map(|p| p.id)
+    }
+}
+
+#[test]
+fn datagram_scheduler_picks_path() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+
+    let available = PathId::ZERO;
+    let server_addr = pair.routes.public_server_addr();
+    let backup = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Backup,
+    )?;
+    pair.drive();
+    assert_matches!(
+        pair.poll(Client),
+        Some(Event::Path(PathEvent::Established { id })) if id == backup
+    );
+    pair.conn_mut(Client)
+        .set_datagram_scheduler(Some(Box::new(ByFirstByte)));
+
+    let dg = |pair: &mut ConnPair, p| pair.path_stats(Client, p).unwrap().frame_tx.datagram;
+    let (a0, b0) = (dg(&mut pair, available), dg(&mut pair, backup));
+    for m in [&b"B1"[..], b"A1", b"B2", b"B3", b"A2"] {
+        pair.datagrams(Client)
+            .send(bytes::Bytes::from_static(m), false)?;
+    }
+    pair.drive();
+    assert_eq!(dg(&mut pair, backup) - b0, 3);
+    assert_eq!(dg(&mut pair, available) - a0, 2);
+    let mut got = Vec::new();
+    while let Some(d) = pair.datagrams(Server).recv() {
+        got.push(d);
+    }
+    assert_eq!(got.len(), 5);
+    Ok(())
+}
+
 #[test]
 fn stream_affinity_selects_second_available_path() -> TestResult {
     let _guard = subscribe();

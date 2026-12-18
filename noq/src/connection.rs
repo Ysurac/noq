@@ -822,6 +822,15 @@ impl Connection {
         self.0.lock_without_waking("stats").inner.stats()
     }
 
+    /// Sets the scheduler that picks the path of each unpinned datagram, see
+    /// [`proto::Connection::set_datagram_scheduler`]
+    pub fn set_datagram_scheduler(&self, scheduler: Option<Box<dyn proto::DatagramScheduler>>) {
+        self.0
+            .lock_and_wake("set_datagram_scheduler")
+            .inner
+            .set_datagram_scheduler(scheduler);
+    }
+
     /// Returns path statistics
     pub fn path_stats(&self, path_id: PathId) -> Option<PathStats> {
         self.0.lock_without_waking("path_stats").path_stats(path_id)

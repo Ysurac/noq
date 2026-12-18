@@ -8,7 +8,9 @@ use alloc::{sync::Arc, vec::Vec};
 use super::util::{
     BwLimitConfig, BwLimitedRouting, ConnPair, ConnPairBuilder, Pair, min_opt, subscribe,
 };
-use crate::{Dir, Duration, Instant, PathId, Side::*, StreamId, WriteError, congestion::Bbr3Config};
+use crate::{
+    Dir, Duration, Instant, PathId, Side::*, StreamId, WriteError, congestion::Bbr3Config,
+};
 
 /// One-way latency of the simulated links, for a 40 ms round trip.
 const ONE_WAY: Duration = Duration::from_millis(20);

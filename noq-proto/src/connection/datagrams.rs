@@ -287,6 +287,8 @@ pub(super) struct DatagramBuffer {
     pinned: BTreeMap<PathId, VecDeque<Datagram>>,
     /// Datagrams in `queue` and `pinned`
     count: usize,
+    /// Unpinned datagrams taken from the front of `queue`: the sequence number of its head
+    popped: u64,
     payload_bytes: usize,
     /// Limit on [`Self::memory_used`]
     capacity: usize,
@@ -298,6 +300,7 @@ impl DatagramBuffer {
             queue: VecDeque::new(),
             pinned: BTreeMap::new(),
             count: 0,
+            popped: 0,
             payload_bytes: 0,
             capacity,
         }
@@ -321,7 +324,10 @@ impl DatagramBuffer {
         self.count += 1;
         match path {
             Some(p) => self.pinned.entry(p).or_default().push_front(datagram),
-            None => self.queue.push_front(datagram),
+            None => {
+                self.popped -= 1;
+                self.queue.push_front(datagram)
+            }
         }
     }
 
@@ -334,7 +340,10 @@ impl DatagramBuffer {
     /// The oldest unpinned datagram, else the oldest pinned one
     fn pop_front(&mut self) -> Option<Datagram> {
         let datagram = match self.queue.pop_front() {
-            Some(d) => d,
+            Some(d) => {
+                self.popped += 1;
+                d
+            }
             None => {
                 let mut entry = self.pinned.first_entry()?;
                 let d = entry.get_mut().pop_front();
@@ -362,7 +371,13 @@ impl DatagramBuffer {
             return None;
         }
         let d = self.queue.pop_front()?;
+        self.popped += 1;
         Some((false, self.taken(d)))
+    }
+
+    /// The head unpinned datagram, with a sequence number that tells it from the others
+    pub(super) fn head(&self) -> Option<(u64, &Datagram)> {
+        Some((self.popped, self.queue.front()?))
     }
 
     /// Drops the datagrams pinned to a path that is gone

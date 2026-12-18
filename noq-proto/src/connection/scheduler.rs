@@ -1,0 +1,60 @@
+//! Application-chosen path for each unpinned datagram, see
+//! [`Connection::set_datagram_scheduler`](super::Connection::set_datagram_scheduler).
+
+use core::fmt::Debug;
+use std::time::Duration;
+
+use crate::{Instant, PathId, PathStatus};
+
+/// Picks the path that sends each unpinned datagram
+///
+/// Called once per datagram when it reaches the head of the queue, with every path of the
+/// connection. A path builds a packet only when it has room in its congestion window, so a
+/// scheduler that picks among paths with [`PathView::can_send`] decides per packet with a
+/// window check, like xquic's schedulers. A pick that cannot send leaves the datagram
+/// queued until that path can, or until a later call picks again. `None` leaves it queued.
+///
+/// The path status is not applied to unpinned datagrams once a scheduler is set: skipping
+/// [`PathStatus::Backup`] paths is the scheduler's choice.
+pub trait DatagramScheduler: Send + Sync + Debug + 'static {
+    /// Picks a path for `datagram`, the payload of the DATAGRAM frame
+    fn pick(&mut self, now: Instant, paths: &[PathView], datagram: &[u8]) -> Option<PathId>;
+}
+
+/// What a [`DatagramScheduler`] knows of a path
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct PathView {
+    /// The path
+    pub id: PathId,
+    /// Our status for the path
+    pub status: PathStatus,
+    /// Validated, not abandoned, with a connection ID of the peer
+    pub usable: bool,
+    /// Usable, with room for a full-size packet in the congestion window
+    pub can_send: bool,
+    /// Smoothed RTT
+    pub rtt: Duration,
+    /// Minimum RTT seen
+    pub min_rtt: Duration,
+    /// Whether the RTT is still the initial guess
+    pub rtt_sampled: bool,
+    /// Congestion window, in bytes
+    pub cwnd: u64,
+    /// Bytes in flight
+    pub in_flight: u64,
+    /// Consecutive probe timeouts
+    pub pto_count: u32,
+    /// Congestion controller's bandwidth estimate, in bits per second
+    pub bandwidth_estimate: Option<u64>,
+    /// QUIC bytes sent on the path, ACK-only packets excluded
+    pub sent_bytes: u64,
+    /// Bytes declared lost
+    pub lost_bytes: u64,
+    /// Packets sent
+    pub sent_packets: u64,
+    /// Packets declared lost
+    pub lost_packets: u64,
+    /// Whether the path sent everything it had last time it was polled
+    pub app_limited: bool,
+}

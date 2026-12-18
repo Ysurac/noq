@@ -66,9 +66,11 @@ mod cid_state;
 use cid_state::CidState;
 
 mod datagrams;
+mod scheduler;
 use datagrams::DatagramState;
 pub(crate) use datagrams::max_datagram_frame_size;
 pub use datagrams::{Datagrams, SendDatagramError};
+pub use scheduler::{DatagramScheduler, PathView};
 
 mod mtud;
 mod pacing;
@@ -259,6 +261,10 @@ pub struct Connection {
     local_cid_state: FxHashMap<PathId, CidState>,
     /// State of the unreliable datagram extension
     datagrams: DatagramState,
+    /// Picks the path of each unpinned datagram, see [`Self::set_datagram_scheduler`]
+    datagram_scheduler: Option<Box<dyn DatagramScheduler>>,
+    /// The head datagram (by its sequence number in the unpinned queue) and its picked path
+    scheduled_head: Option<(u64, PathId)>,
     /// Path level statistics.
     path_stats: PathStatsMap,
     /// Accumulated stats of all discarded paths.
@@ -429,6 +435,8 @@ impl Connection {
                 config.send_fairness,
             ),
             datagrams: DatagramState::new(&config),
+            datagram_scheduler: None,
+            scheduled_head: None,
             config,
             remote_cids: FxHashMap::from_iter([(PathId::ZERO, CidQueue::new(remote_cid))]),
             rng,
@@ -1521,8 +1529,13 @@ impl Connection {
                 // A new datagram needs to be started.
                 transmit.segment_size()
             };
-            let can_send =
-                self.space_can_send(space_id, path_id, max_packet_size, connection_close_pending);
+            let can_send = self.space_can_send(
+                space_id,
+                path_id,
+                max_packet_size,
+                connection_close_pending,
+                now,
+            );
             let needs_loss_probe = self.spaces[space_id].for_path(path_id).loss_probes > 0;
             let space_will_send = {
                 if scheduling_info.is_abandoned {
@@ -1815,9 +1828,20 @@ impl Connection {
                 && let Some(next_space_id) = space_id.next()
                 && max_packet_size > MIN_PACKET_SPACE
                 && self
-                    .space_can_send(space_id, path_id, max_packet_size, connection_close_pending)
+                    .space_can_send(
+                        space_id,
+                        path_id,
+                        max_packet_size,
+                        connection_close_pending,
+                        now,
+                    )
                     .is_empty()
-                && self.has_pending_packet(next_space_id, max_packet_size, connection_close_pending)
+                && self.has_pending_packet(
+                    next_space_id,
+                    max_packet_size,
+                    connection_close_pending,
+                    now,
+                )
             {
                 // We can append/coalesce the next packet into the current
                 // datagram. Finish the current packet without adding extra padding.
@@ -1951,6 +1975,7 @@ impl Connection {
         current_space_id: SpaceId,
         max_packet_size: usize,
         connection_close_pending: bool,
+        now: Instant,
     ) -> bool {
         let mut space_id = current_space_id;
         loop {
@@ -1959,6 +1984,7 @@ impl Connection {
                 PathId::ZERO,
                 max_packet_size,
                 connection_close_pending,
+                now,
             );
             if !can_send.is_empty() {
                 return true;
@@ -2232,6 +2258,7 @@ impl Connection {
         path_id: PathId,
         packet_size: usize,
         connection_close_pending: bool,
+        now: Instant,
     ) -> SendableFrames {
         let space = &mut self.spaces[space_id];
         let space_has_crypto = self.crypto_state.has_keys(space_id.encryption_level());
@@ -2258,6 +2285,12 @@ impl Connection {
             let frame_space_1rtt =
                 packet_size.saturating_sub(self.predict_1rtt_overhead(pn, path_id));
             can_send |= self.can_send_1rtt(path_id, frame_space_1rtt);
+            if self.datagram_scheduler.is_some()
+                && self.datagrams.outgoing.can_send_1rtt(frame_space_1rtt)
+                && self.scheduler_accepts(path_id, now)
+            {
+                can_send.space_specific = true;
+            }
         }
 
         can_send.close = connection_close_pending && space_has_crypto;
@@ -6647,10 +6680,12 @@ impl Connection {
             && builder.frame_space_remaining() > Datagram::SIZE_BOUND
             && space_id == SpaceId::Data
         {
-            match self
-                .datagrams
-                .write(builder, stats, path_id, scheduling_info.status_allows_data)
-            {
+            let unpinned = match self.datagram_scheduler.is_some() {
+                true => self.scheduler_accepts(path_id, now),
+                false => scheduling_info.status_allows_data,
+            };
+            let stats = &mut self.path_stats.get_mut(path_id).frame_tx;
+            match self.datagrams.write(builder, stats, path_id, unpinned) {
                 true => {
                     sent_datagrams = true;
                 }
@@ -6662,6 +6697,9 @@ impl Connection {
             self.datagrams.send_blocked = false;
         }
 
+        // The scheduler needed all of `self` above
+        let stats = &mut self.path_stats.get_mut(path_id).frame_tx;
+        let space = &mut self.spaces[space_id];
         let path = &mut self.paths.get_mut(&path_id).expect("known path").data;
 
         // NEW_TOKEN
@@ -7104,6 +7142,76 @@ impl Connection {
     ///
     /// See also [`PacketSpace::can_send`] which keeps track of all other frame types that
     /// may need to be sent.
+    /// Sets the [`DatagramScheduler`] that picks the path of each unpinned datagram
+    ///
+    /// `None` restores the default: any path the status allows takes the next datagram.
+    pub fn set_datagram_scheduler(&mut self, scheduler: Option<Box<dyn DatagramScheduler>>) {
+        self.datagram_scheduler = scheduler;
+        self.scheduled_head = None;
+    }
+
+    /// What the scheduler knows of `path_id`
+    fn path_view(&self, path_id: PathId, path: &PathState) -> PathView {
+        let data = &path.data;
+        let usable = self.remote_cids.contains_key(&path_id)
+            && !self.abandoned_paths.contains(&path_id)
+            && data.validated;
+        let stats = self.path_stats.get(path_id).unwrap_or_default();
+        PathView {
+            id: path_id,
+            status: data.local_status(),
+            usable,
+            can_send: usable
+                && data.in_flight.bytes + u64::from(data.current_mtu()) <= data.congestion.window(),
+            rtt: data.rtt.get(),
+            min_rtt: data.rtt.min(),
+            rtt_sampled: data.rtt.has_sample(),
+            cwnd: data.congestion.window(),
+            in_flight: data.in_flight.bytes,
+            pto_count: data.pto_count,
+            bandwidth_estimate: data.congestion.metrics().bandwidth_estimate,
+            sent_bytes: stats.sent_bytes,
+            lost_bytes: stats.lost_bytes,
+            sent_packets: stats.sent_packets,
+            lost_packets: stats.lost_packets,
+            app_limited: data.app_limited,
+        }
+    }
+
+    /// Whether the scheduler gives the head unpinned datagram to `path_id`
+    ///
+    /// The pick is kept for that datagram while its path can send, so the scheduler is asked
+    /// once per datagram, not once per path that looks at it.
+    fn scheduler_accepts(&mut self, path_id: PathId, now: Instant) -> bool {
+        let Some((seq, head)) = self.datagrams.outgoing.head() else {
+            return false;
+        };
+        if let Some((s, picked)) = self.scheduled_head
+            && s == seq
+        {
+            if picked == path_id {
+                return true;
+            }
+            if let Some(path) = self.paths.get(&picked)
+                && self.path_view(picked, path).can_send
+            {
+                return false;
+            }
+        }
+        let views: Vec<PathView> = self
+            .paths
+            .iter()
+            .map(|(id, path)| self.path_view(*id, path))
+            .collect();
+        let head = head.data.clone();
+        let pick = self
+            .datagram_scheduler
+            .as_mut()
+            .and_then(|s| s.pick(now, &views, &head));
+        self.scheduled_head = pick.map(|p| (seq, p));
+        pick == Some(path_id)
+    }
+
     fn can_send_1rtt(&self, path_id: PathId, max_size: usize) -> SendableFrames {
         let network_path = self.path_data(path_id).network_path;
         let probing_frames = self
@@ -7119,7 +7227,8 @@ impl Connection {
 
         // Stream control frames are checked in PacketSpace::can_send, only check data here.
         let other = self.streams.can_send_any_stream_data()
-            || self.datagrams.outgoing.can_send_1rtt(max_size);
+            || (self.datagram_scheduler.is_none()
+                && self.datagrams.outgoing.can_send_1rtt(max_size));
 
         // All `false` fields are set in PacketSpace::can_send.
         SendableFrames {
