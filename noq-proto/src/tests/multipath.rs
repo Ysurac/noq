@@ -1398,6 +1398,56 @@ fn stream_affinity_overrides_backup_status() -> TestResult {
 }
 
 #[test]
+fn pinned_datagram_overrides_backup_status() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+
+    let available = PathId::ZERO;
+    let server_addr = pair.routes.public_server_addr();
+    let backup = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Backup,
+    )?;
+    pair.drive();
+    assert_matches!(
+        pair.poll(Client),
+        Some(Event::Path(PathEvent::Established { id })) if id == backup
+    );
+
+    for (pin, expected_path, other_path) in
+        [(None, available, backup), (Some(backup), backup, available)]
+    {
+        let dg = |pair: &mut ConnPair, p| pair.path_stats(Client, p).unwrap().frame_tx.datagram;
+        let (expected_before, other_before) =
+            (dg(&mut pair, expected_path), dg(&mut pair, other_path));
+
+        let msg = bytes::Bytes::from_static(b"pinned datagram");
+        pair.datagrams(Client).send_on(pin, msg.clone(), false)?;
+        pair.drive();
+
+        assert_eq!(
+            dg(&mut pair, expected_path),
+            expected_before + 1,
+            "pin {pin:?}"
+        );
+        assert_eq!(dg(&mut pair, other_path), other_before, "pin {pin:?}");
+        assert_eq!(pair.datagrams(Server).recv(), Some(msg));
+    }
+
+    // A pin to a path that does not exist leaves the datagram unpinned.
+    pair.datagrams(Client)
+        .send_on(Some(PathId(99)), bytes::Bytes::from_static(b"x"), false)?;
+    pair.drive();
+    assert_eq!(
+        pair.datagrams(Server).recv(),
+        Some(bytes::Bytes::from_static(b"x"))
+    );
+
+    Ok(())
+}
+
+#[test]
 fn stream_affinity_selects_second_available_path() -> TestResult {
     let _guard = subscribe();
     let mut pair = ConnPair::builder().enable_multipath().connect();

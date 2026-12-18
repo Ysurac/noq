@@ -96,7 +96,9 @@ pub use spaces::Retransmits;
 #[cfg(not(fuzzing))]
 use spaces::Retransmits;
 pub(crate) use spaces::SpaceKind;
-use spaces::{OpenStatus, PacketNumberSpace, PacketSpace, SendableFrames, SentPacket, ThinRetransmits};
+use spaces::{
+    OpenStatus, PacketNumberSpace, PacketSpace, SendableFrames, SentPacket, ThinRetransmits,
+};
 
 mod stats;
 pub use stats::{ConnectionStats, FrameStats, PathStats, UdpStats};
@@ -3460,6 +3462,7 @@ impl Connection {
         self.path_stats.discard(&path_id);
         self.partial_stats += path_stats;
         self.paths.remove(&path_id);
+        self.datagrams.outgoing.drop_path(path_id);
         self.spaces[SpaceId::Data].number_spaces.remove(&path_id);
 
         self.events.push_back(
@@ -6579,13 +6582,16 @@ impl Connection {
 
         // DATAGRAM
         let mut sent_datagrams = false;
+        // Pinned datagrams ignore the path status, like sticky streams.
         while !scheduling_info.is_abandoned
             && scheduling_info.can_send_data
-            && scheduling_info.status_allows_data
             && builder.frame_space_remaining() > Datagram::SIZE_BOUND
             && space_id == SpaceId::Data
         {
-            match self.datagrams.write(builder, stats) {
+            match self
+                .datagrams
+                .write(builder, stats, path_id, scheduling_info.status_allows_data)
+            {
                 true => {
                     sent_datagrams = true;
                 }
@@ -7049,7 +7055,8 @@ impl Connection {
                 .number_spaces
                 .get(&path_id)
                 .is_some_and(|pns| pns.pending_path_responses.has_pending_on_path(network_path));
-        let space_specific = self.streams.can_send_sticky_stream_data(path_id);
+        let space_specific = self.streams.can_send_sticky_stream_data(path_id)
+            || self.datagrams.outgoing.can_send_pinned(path_id, max_size);
 
         // Stream control frames are checked in PacketSpace::can_send, only check data here.
         let other = self.streams.can_send_any_stream_data()

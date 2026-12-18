@@ -717,13 +717,29 @@ impl Connection {
     ///
     /// [`send_datagram()`]: Connection::send_datagram
     pub fn send_many_datagrams(&self, datagrams: &[Bytes]) -> Result<usize, SendDatagramError> {
+        self.send_many_datagrams_on(None, datagrams, true)
+    }
+
+    /// Like [`send_many_datagrams()`], but pins the datagrams to `path` (see
+    /// [`proto::Datagrams::send_on`]) and lets the caller choose: `drop = false` queues only
+    /// what fits and returns the count, so the caller can wait with
+    /// [`send_datagram_wait_on()`] instead of losing old datagrams.
+    ///
+    /// [`send_many_datagrams()`]: Connection::send_many_datagrams
+    /// [`send_datagram_wait_on()`]: Connection::send_datagram_wait_on
+    pub fn send_many_datagrams_on(
+        &self,
+        path: Option<PathId>,
+        datagrams: &[Bytes],
+        drop: bool,
+    ) -> Result<usize, SendDatagramError> {
         let conn = &mut *self.0.lock_and_wake("send_many_datagrams");
         if let Some(ref x) = conn.error {
             return Err(SendDatagramError::ConnectionLost(x.clone()));
         }
         conn.inner
             .datagrams()
-            .send_many(datagrams, true)
+            .send_many_on(path, datagrams, drop)
             .map_err(|e| {
                 use proto::SendDatagramError::*;
                 match e {
@@ -744,8 +760,17 @@ impl Connection {
     ///
     /// [`send_datagram()`]: Connection::send_datagram
     pub fn send_datagram_wait(&self, data: Bytes) -> SendDatagram<'_> {
+        self.send_datagram_wait_on(None, data)
+    }
+
+    /// Like [`send_datagram_wait()`], but pins the datagram to `path`, see
+    /// [`proto::Datagrams::send_on`].
+    ///
+    /// [`send_datagram_wait()`]: Connection::send_datagram_wait
+    pub fn send_datagram_wait_on(&self, path: Option<PathId>, data: Bytes) -> SendDatagram<'_> {
         SendDatagram {
             conn: &self.0,
+            path,
             data: Some(data),
             notify: self.0.shared.datagrams_unblocked.notified(),
         }
@@ -1269,6 +1294,7 @@ pin_project! {
     /// Future produced by [`Connection::send_datagram_wait`]
     pub struct SendDatagram<'a> {
         conn: &'a ConnectionRef,
+        path: Option<PathId>,
         data: Option<Bytes>,
         #[pin]
         notify: Notified<'a>,
@@ -1287,7 +1313,7 @@ impl Future for SendDatagram<'_> {
         match state
             .inner
             .datagrams()
-            .send(this.data.take().unwrap(), false)
+            .send_on(*this.path, this.data.take().unwrap(), false)
         {
             Ok(()) => Poll::Ready(Ok(())),
             Err(e) => Poll::Ready(Err(match e {

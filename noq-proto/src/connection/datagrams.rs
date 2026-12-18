@@ -1,4 +1,4 @@
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 
 use bytes::Bytes;
 use thiserror::Error;
@@ -6,7 +6,7 @@ use tracing::trace;
 
 use super::Connection;
 use crate::{
-    FrameStats, TransportConfig, TransportError,
+    FrameStats, PathId, TransportConfig, TransportError,
     connection::PacketBuilder,
     frame::{Datagram, FrameStruct},
 };
@@ -27,6 +27,24 @@ impl Datagrams<'_> {
     ///
     /// Returns `Err` iff a `len`-byte datagram cannot currently be sent.
     pub fn send(&mut self, data: Bytes, drop: bool) -> Result<(), SendDatagramError> {
+        self.send_on(None, data, drop)
+    }
+
+    /// Like [`Self::send`], but pins the datagram to `path`.
+    ///
+    /// A pinned datagram is only sent on that path, whatever its [`PathStatus`], like a
+    /// [`StreamAffinity::Sticky`] stream. `None`, or a path that is unknown or abandoned,
+    /// leaves the datagram unpinned: any path the normal rules allow may send it.
+    ///
+    /// [`PathStatus`]: crate::PathStatus
+    /// [`StreamAffinity::Sticky`]: crate::StreamAffinity::Sticky
+    pub fn send_on(
+        &mut self,
+        path: Option<PathId>,
+        data: Bytes,
+        drop: bool,
+    ) -> Result<(), SendDatagramError> {
+        let path = self.live_path(path);
         if self.conn.datagrams.incoming.is_none() {
             return Err(SendDatagramError::Disabled);
         }
@@ -43,8 +61,12 @@ impl Datagrams<'_> {
             datagrams.send_blocked = true;
             return Err(SendDatagramError::Blocked(data));
         }
-        datagrams.outgoing.push_back(Datagram { data });
+        datagrams.outgoing.push_back_on(path, Datagram { data });
         Ok(())
+    }
+
+    fn live_path(&self, path: Option<PathId>) -> Option<PathId> {
+        path.filter(|p| self.conn.paths.contains_key(p) && !self.conn.abandoned_paths.contains(p))
     }
 
     /// Queue many unreliable, unordered datagrams for transmission in a single call.
@@ -70,6 +92,17 @@ impl Datagrams<'_> {
         datagrams: &[Bytes],
         drop: bool,
     ) -> Result<usize, SendDatagramError> {
+        self.send_many_on(None, datagrams, drop)
+    }
+
+    /// Like [`Self::send_many`], but pins every datagram to `path`, see [`Self::send_on`].
+    pub fn send_many_on(
+        &mut self,
+        path: Option<PathId>,
+        datagrams: &[Bytes],
+        drop: bool,
+    ) -> Result<usize, SendDatagramError> {
+        let path = self.live_path(path);
         if self.conn.datagrams.incoming.is_none() {
             return Err(SendDatagramError::Disabled);
         }
@@ -92,7 +125,9 @@ impl Datagrams<'_> {
                 state.send_blocked = true;
                 break;
             }
-            state.outgoing.push_back(Datagram { data: data.clone() });
+            state
+                .outgoing
+                .push_back_on(path, Datagram { data: data.clone() });
             queued += 1;
         }
 
@@ -199,21 +234,25 @@ impl DatagramState {
 
     /// Attempt to write a datagram frame into `buf`, consuming it from `self.outgoing`
     ///
+    /// Datagrams pinned to `path_id` go first, then unpinned ones if `unpinned` allows.
     /// Returns whether a frame was written. At most `max_size` bytes will be written, including
     /// framing.
     pub(super) fn write<'a, 'b>(
         &mut self,
         buf: &mut PacketBuilder<'a, 'b>,
         stat: &mut FrameStats,
+        path_id: PathId,
+        unpinned: bool,
     ) -> bool {
-        let Some(datagram) = self.outgoing.pop_front() else {
+        let Some((pinned, datagram)) = self.outgoing.pop_front_for(path_id, unpinned) else {
             return false;
         };
 
         if buf.frame_space_remaining() < datagram.size(true) {
             // Future work: we could be more clever about cramming small datagrams into
             // mostly-full packets when a larger one is queued first
-            self.outgoing.push_front(datagram);
+            self.outgoing
+                .push_front_on(pinned.then_some(path_id), datagram);
             return false;
         }
 
@@ -242,7 +281,12 @@ impl DatagramState {
 }
 
 pub(super) struct DatagramBuffer {
+    /// Unpinned datagrams, which any path may send
     queue: VecDeque<Datagram>,
+    /// Datagrams pinned to one path, see [`Datagrams::send_on`]
+    pinned: BTreeMap<PathId, VecDeque<Datagram>>,
+    /// Datagrams in `queue` and `pinned`
+    count: usize,
     payload_bytes: usize,
     /// Limit on [`Self::memory_used`]
     capacity: usize,
@@ -252,25 +296,80 @@ impl DatagramBuffer {
     fn new(capacity: usize) -> Self {
         Self {
             queue: VecDeque::new(),
+            pinned: BTreeMap::new(),
+            count: 0,
             payload_bytes: 0,
             capacity,
         }
     }
 
     fn push_back(&mut self, datagram: Datagram) {
-        self.payload_bytes += datagram.data.len();
-        self.queue.push_back(datagram);
+        self.push_back_on(None, datagram);
     }
 
-    fn pop_front(&mut self) -> Option<Datagram> {
-        let datagram = self.queue.pop_front()?;
+    fn push_back_on(&mut self, path: Option<PathId>, datagram: Datagram) {
+        self.payload_bytes += datagram.data.len();
+        self.count += 1;
+        match path {
+            Some(p) => self.pinned.entry(p).or_default().push_back(datagram),
+            None => self.queue.push_back(datagram),
+        }
+    }
+
+    fn push_front_on(&mut self, path: Option<PathId>, datagram: Datagram) {
+        self.payload_bytes += datagram.data.len();
+        self.count += 1;
+        match path {
+            Some(p) => self.pinned.entry(p).or_default().push_front(datagram),
+            None => self.queue.push_front(datagram),
+        }
+    }
+
+    fn taken(&mut self, datagram: Datagram) -> Datagram {
         self.payload_bytes -= datagram.data.len();
-        Some(datagram)
+        self.count -= 1;
+        datagram
     }
 
-    fn push_front(&mut self, datagram: Datagram) {
-        self.payload_bytes += datagram.data.len();
-        self.queue.push_front(datagram);
+    /// The oldest unpinned datagram, else the oldest pinned one
+    fn pop_front(&mut self) -> Option<Datagram> {
+        let datagram = match self.queue.pop_front() {
+            Some(d) => d,
+            None => {
+                let mut entry = self.pinned.first_entry()?;
+                let d = entry.get_mut().pop_front();
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+                d?
+            }
+        };
+        Some(self.taken(datagram))
+    }
+
+    /// Next datagram `path_id` may send: its pinned ones, then unpinned ones if allowed.
+    /// The bool tells whether the datagram was pinned.
+    fn pop_front_for(&mut self, path_id: PathId, unpinned: bool) -> Option<(bool, Datagram)> {
+        if let Some(q) = self.pinned.get_mut(&path_id)
+            && let Some(d) = q.pop_front()
+        {
+            if q.is_empty() {
+                self.pinned.remove(&path_id);
+            }
+            return Some((true, self.taken(d)));
+        }
+        if !unpinned {
+            return None;
+        }
+        let d = self.queue.pop_front()?;
+        Some((false, self.taken(d)))
+    }
+
+    /// Drops the datagrams pinned to a path that is gone
+    pub(super) fn drop_path(&mut self, path_id: PathId) {
+        for d in self.pinned.remove(&path_id).into_iter().flatten() {
+            self.taken(d);
+        }
     }
 
     /// Bookkeeping overhead of each queued datagram, counted against the buffer size along with
@@ -314,26 +413,38 @@ impl DatagramBuffer {
 
     fn memory_used(&self) -> usize {
         self.payload_bytes
-            .saturating_add(self.queue.len().saturating_mul(Self::OVERHEAD))
+            .saturating_add(self.count.saturating_mul(Self::OVERHEAD))
     }
 
+    /// Whether an unpinned datagram can be sent in a `max_size` packet
     pub(super) fn can_send_1rtt(&self, max_size: usize) -> bool {
         self.queue.front().is_some_and(|x| x.size(true) <= max_size)
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.queue.is_empty()
+    /// Whether a datagram pinned to `path_id` can be sent in a `max_size` packet
+    pub(super) fn can_send_pinned(&self, path_id: PathId, max_size: usize) -> bool {
+        self.pinned
+            .get(&path_id)
+            .and_then(|q| q.front())
+            .is_some_and(|x| x.size(true) <= max_size)
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Only used for the incoming buffer, which has no pinned datagrams.
     fn len(&self) -> usize {
         self.queue.len()
     }
 
-    /// Removes and returns the first `n` datagrams, in arrival order.
+    /// Removes and returns the first `n` unpinned datagrams, in arrival order.
     fn drain_front(&mut self, n: usize) -> impl Iterator<Item = Datagram> + '_ {
         let payload_bytes = &mut self.payload_bytes;
-        self.queue.drain(..n).inspect(|datagram| {
+        let count = &mut self.count;
+        self.queue.drain(..n).inspect(move |datagram| {
             *payload_bytes -= datagram.data.len();
+            *count -= 1;
         })
     }
 
@@ -345,7 +456,8 @@ impl DatagramBuffer {
     /// queued but can't send it.
     pub(super) fn drop_oversized(&mut self, max_payload: usize) -> bool {
         let mut dropped_any = false;
-        self.queue.retain(|datagram| {
+        let (payload_bytes, count) = (&mut self.payload_bytes, &mut self.count);
+        let mut keep = |datagram: &Datagram| {
             let result = datagram.data.len() <= max_payload;
             if !result {
                 trace!(
@@ -353,11 +465,17 @@ impl DatagramBuffer {
                     datagram.data.len(),
                     max_payload
                 );
-                self.payload_bytes -= datagram.data.len();
+                *payload_bytes -= datagram.data.len();
+                *count -= 1;
                 dropped_any = true;
             }
             result
-        });
+        };
+        self.queue.retain(&mut keep);
+        for q in self.pinned.values_mut() {
+            q.retain(&mut keep);
+        }
+        self.pinned.retain(|_, q| !q.is_empty());
         dropped_any
     }
 }
@@ -391,6 +509,7 @@ mod tests {
             data: Bytes::from_static(&[0]),
         });
         buffer.payload_bytes = usize::MAX - 1;
+        buffer.count = 1;
 
         buffer.make_space_for(2);
 
