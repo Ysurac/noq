@@ -263,6 +263,8 @@ pub struct Connection {
     datagrams: DatagramState,
     /// Picks the path of each unpinned datagram, see [`Self::set_datagram_scheduler`]
     datagram_scheduler: Option<Box<dyn DatagramScheduler>>,
+    /// The scheduler's view of the paths, kept to reuse its allocation
+    path_views: Vec<PathView>,
     /// The head datagram (by its sequence number in the unpinned queue) and its picked path
     scheduled_head: Option<(u64, PathId)>,
     /// Path level statistics.
@@ -436,6 +438,7 @@ impl Connection {
             ),
             datagrams: DatagramState::new(&config),
             datagram_scheduler: None,
+            path_views: Vec::new(),
             scheduled_head: None,
             config,
             remote_cids: FxHashMap::from_iter([(PathId::ZERO, CidQueue::new(remote_cid))]),
@@ -2285,7 +2288,7 @@ impl Connection {
             let frame_space_1rtt =
                 packet_size.saturating_sub(self.predict_1rtt_overhead(pn, path_id));
             can_send |= self.can_send_1rtt(path_id, frame_space_1rtt);
-            if self.datagram_scheduler.is_some()
+            if self.scheduling()
                 && self.datagrams.outgoing.can_send_1rtt(frame_space_1rtt)
                 && self.scheduler_accepts(path_id, now)
             {
@@ -6680,7 +6683,7 @@ impl Connection {
             && builder.frame_space_remaining() > Datagram::SIZE_BOUND
             && space_id == SpaceId::Data
         {
-            let unpinned = match self.datagram_scheduler.is_some() {
+            let unpinned = match self.scheduling() {
                 true => self.scheduler_accepts(path_id, now),
                 false => scheduling_info.status_allows_data,
             };
@@ -7150,6 +7153,11 @@ impl Connection {
         self.scheduled_head = None;
     }
 
+    /// Whether the scheduler picks paths: there is one, and more than one path to pick
+    fn scheduling(&self) -> bool {
+        self.datagram_scheduler.is_some() && self.paths.len() > 1
+    }
+
     /// What the scheduler knows of `path_id`
     fn path_view(&self, path_id: PathId, path: &PathState) -> PathView {
         let data = &path.data;
@@ -7198,16 +7206,15 @@ impl Connection {
                 return false;
             }
         }
-        let views: Vec<PathView> = self
-            .paths
-            .iter()
-            .map(|(id, path)| self.path_view(*id, path))
-            .collect();
         let head = head.data.clone();
+        let mut views = core::mem::take(&mut self.path_views);
+        views.clear();
+        views.extend(self.paths.iter().map(|(id, path)| self.path_view(*id, path)));
         let pick = self
             .datagram_scheduler
             .as_mut()
             .and_then(|s| s.pick(now, &views, &head));
+        self.path_views = views;
         self.scheduled_head = pick.map(|p| (seq, p));
         pick == Some(path_id)
     }
@@ -7227,8 +7234,7 @@ impl Connection {
 
         // Stream control frames are checked in PacketSpace::can_send, only check data here.
         let other = self.streams.can_send_any_stream_data()
-            || (self.datagram_scheduler.is_none()
-                && self.datagrams.outgoing.can_send_1rtt(max_size));
+            || (!self.scheduling() && self.datagrams.outgoing.can_send_1rtt(max_size));
 
         // All `false` fields are set in PacketSpace::can_send.
         SendableFrames {

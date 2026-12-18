@@ -22,7 +22,7 @@ pub trait DatagramScheduler: Send + Sync + Debug + 'static {
 }
 
 /// What a [`DatagramScheduler`] knows of a path
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct PathView {
     /// The path
