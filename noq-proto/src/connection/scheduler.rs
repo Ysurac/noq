@@ -2,7 +2,7 @@
 //! [`Connection::set_datagram_scheduler`](super::Connection::set_datagram_scheduler).
 
 use core::fmt::Debug;
-use std::time::Duration;
+use core::time::Duration;
 
 use crate::{Instant, PathId, PathStatus};
 

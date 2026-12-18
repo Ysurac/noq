@@ -1512,7 +1512,9 @@ fn datagram_scheduler_picks_path() -> TestResult {
 }
 
 /// Opens a second available path and sets `r` on the client.
-fn reinjection_pair(r: crate::Reinjection) -> Result<(ConnPair, PathId), Box<dyn std::error::Error>> {
+fn reinjection_pair(
+    r: crate::Reinjection,
+) -> Result<(ConnPair, PathId), Box<dyn core::error::Error>> {
     let mut pair = ConnPair::builder().enable_multipath().connect();
     let server_addr = pair.routes.public_server_addr();
     let second = pair.open_path(
@@ -1529,7 +1531,10 @@ fn reinjection_pair(r: crate::Reinjection) -> Result<(ConnPair, PathId), Box<dyn
     Ok((pair, second))
 }
 
-fn send_uni(pair: &mut ConnPair, msg: &'static [u8]) -> Result<crate::StreamId, Box<dyn std::error::Error>> {
+fn send_uni(
+    pair: &mut ConnPair,
+    msg: &'static [u8],
+) -> Result<crate::StreamId, Box<dyn core::error::Error>> {
     let stream = pair.streams(Client).open(Dir::Uni).unwrap();
     pair.send_stream(Client, stream).write(msg)?;
     pair.send_stream(Client, stream).finish()?;
@@ -1581,7 +1586,10 @@ fn reinjection_deadline_waits_for_the_deadline() -> TestResult {
     pair.server.inbound.clear();
     pair.time += Duration::from_millis(30);
     pair.drive();
-    assert_eq!(pair.path_stats(Client, second).unwrap().reinject_tx_bytes, 14);
+    assert_eq!(
+        pair.path_stats(Client, second).unwrap().reinject_tx_bytes,
+        14
+    );
     assert_eq!(pair.streams(Server).accept(Dir::Uni), Some(stream));
     Ok(())
 }

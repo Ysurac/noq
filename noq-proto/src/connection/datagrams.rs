@@ -283,12 +283,10 @@ impl DatagramState {
 pub(super) struct DatagramBuffer {
     /// Unpinned datagrams, which any path may send
     queue: VecDeque<Datagram>,
-    /// Datagrams pinned to one path, see [`Datagrams::send_on`]
-    pinned: BTreeMap<PathId, VecDeque<Datagram>>,
+    /// Datagrams pinned to one path, see [`Datagrams::send_on`], and their payload bytes
+    pinned: BTreeMap<PathId, (VecDeque<Datagram>, usize)>,
     /// Datagrams in `queue` and `pinned`
     count: usize,
-    /// Unpinned datagrams taken from the front of `queue`: the sequence number of its head
-    popped: u64,
     payload_bytes: usize,
     /// Limit on [`Self::memory_used`]
     capacity: usize,
@@ -300,7 +298,6 @@ impl DatagramBuffer {
             queue: VecDeque::new(),
             pinned: BTreeMap::new(),
             count: 0,
-            popped: 0,
             payload_bytes: 0,
             capacity,
         }
@@ -314,7 +311,11 @@ impl DatagramBuffer {
         self.payload_bytes += datagram.data.len();
         self.count += 1;
         match path {
-            Some(p) => self.pinned.entry(p).or_default().push_back(datagram),
+            Some(p) => {
+                let e = self.pinned.entry(p).or_default();
+                e.1 += datagram.data.len();
+                e.0.push_back(datagram)
+            }
             None => self.queue.push_back(datagram),
         }
     }
@@ -323,11 +324,12 @@ impl DatagramBuffer {
         self.payload_bytes += datagram.data.len();
         self.count += 1;
         match path {
-            Some(p) => self.pinned.entry(p).or_default().push_front(datagram),
-            None => {
-                self.popped -= 1;
-                self.queue.push_front(datagram)
+            Some(p) => {
+                let e = self.pinned.entry(p).or_default();
+                e.1 += datagram.data.len();
+                e.0.push_front(datagram)
             }
+            None => self.queue.push_front(datagram),
         }
     }
 
@@ -340,17 +342,16 @@ impl DatagramBuffer {
     /// The oldest unpinned datagram, else the oldest pinned one
     fn pop_front(&mut self) -> Option<Datagram> {
         let datagram = match self.queue.pop_front() {
-            Some(d) => {
-                self.popped += 1;
-                d
-            }
+            Some(d) => d,
             None => {
                 let mut entry = self.pinned.first_entry()?;
-                let d = entry.get_mut().pop_front();
-                if entry.get().is_empty() {
+                let e = entry.get_mut();
+                let d = e.0.pop_front()?;
+                e.1 -= d.data.len();
+                if e.0.is_empty() {
                     entry.remove();
                 }
-                d?
+                d
             }
         };
         Some(self.taken(datagram))
@@ -359,9 +360,10 @@ impl DatagramBuffer {
     /// Next datagram `path_id` may send: its pinned ones, then unpinned ones if allowed.
     /// The bool tells whether the datagram was pinned.
     fn pop_front_for(&mut self, path_id: PathId, unpinned: bool) -> Option<(bool, Datagram)> {
-        if let Some(q) = self.pinned.get_mut(&path_id)
+        if let Some((q, bytes)) = self.pinned.get_mut(&path_id)
             && let Some(d) = q.pop_front()
         {
+            *bytes -= d.data.len();
             if q.is_empty() {
                 self.pinned.remove(&path_id);
             }
@@ -371,18 +373,32 @@ impl DatagramBuffer {
             return None;
         }
         let d = self.queue.pop_front()?;
-        self.popped += 1;
         Some((false, self.taken(d)))
     }
 
-    /// The head unpinned datagram, with a sequence number that tells it from the others
-    pub(super) fn head(&self) -> Option<(u64, &Datagram)> {
-        Some((self.popped, self.queue.front()?))
+    /// The head unpinned datagram
+    pub(super) fn head(&self) -> Option<&Datagram> {
+        self.queue.front()
+    }
+
+    /// Moves the head unpinned datagram to the queue of `path_id`, which then sends it at
+    /// its own pace: a path waiting for its pacer does not hold up the datagrams behind.
+    pub(super) fn assign_head(&mut self, path_id: PathId) {
+        if let Some(d) = self.queue.pop_front() {
+            self.payload_bytes -= d.data.len();
+            self.count -= 1;
+            self.push_back_on(Some(path_id), d);
+        }
+    }
+
+    /// Payload bytes queued for `path_id` only
+    pub(super) fn pinned_bytes(&self, path_id: PathId) -> usize {
+        self.pinned.get(&path_id).map_or(0, |e| e.1)
     }
 
     /// Drops the datagrams pinned to a path that is gone
     pub(super) fn drop_path(&mut self, path_id: PathId) {
-        for d in self.pinned.remove(&path_id).into_iter().flatten() {
+        for d in self.pinned.remove(&path_id).into_iter().flat_map(|e| e.0) {
             self.taken(d);
         }
     }
@@ -440,7 +456,7 @@ impl DatagramBuffer {
     pub(super) fn can_send_pinned(&self, path_id: PathId, max_size: usize) -> bool {
         self.pinned
             .get(&path_id)
-            .and_then(|q| q.front())
+            .and_then(|e| e.0.front())
             .is_some_and(|x| x.size(true) <= max_size)
     }
 
@@ -487,10 +503,11 @@ impl DatagramBuffer {
             result
         };
         self.queue.retain(&mut keep);
-        for q in self.pinned.values_mut() {
+        for (q, bytes) in self.pinned.values_mut() {
             q.retain(&mut keep);
+            *bytes = q.iter().map(|d| d.data.len()).sum();
         }
-        self.pinned.retain(|_, q| !q.is_empty());
+        self.pinned.retain(|_, e| !e.0.is_empty());
         dropped_any
     }
 }
@@ -586,6 +603,30 @@ mod tests {
         assert!(state.outgoing.drop_oversized(valid.len()));
         assert_eq!(state.outgoing.pop_front().unwrap().data, valid);
         assert!(state.outgoing.is_empty());
+    }
+
+    #[test]
+    fn assigned_datagrams_count_per_path() {
+        let d = |n| Datagram {
+            data: Bytes::from(alloc::vec![0; n]),
+        };
+        let (a, b) = (PathId::ZERO, PathId(1));
+        let mut buf = DatagramBuffer::new(1 << 16);
+        for n in [3, 5, 7, 11] {
+            buf.push_back(d(n));
+        }
+        buf.assign_head(a);
+        buf.assign_head(b);
+        buf.assign_head(a);
+        assert_eq!((buf.pinned_bytes(a), buf.pinned_bytes(b)), (10, 5));
+        // Path a sends its own first, then only its own: the unpinned 11 is not its.
+        assert_eq!(buf.pop_front_for(a, false).unwrap().1.data.len(), 3);
+        assert_eq!(buf.pinned_bytes(a), 7);
+        assert!(buf.drop_oversized(6));
+        assert_eq!((buf.pinned_bytes(a), buf.pinned_bytes(b)), (0, 5));
+        buf.drop_path(b);
+        assert_eq!(buf.pinned_bytes(b), 0);
+        assert!(buf.is_empty() && buf.memory_used() == 0);
     }
 }
 
