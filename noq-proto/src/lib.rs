@@ -57,7 +57,7 @@ pub use crate::connection::{
     Chunk, Chunks, ClosePathError, ClosedPath, ClosedStream, Connection, ConnectionError,
     ConnectionStats, DatagramScheduler, Datagrams, Event, FinishError, FrameStats,
     MultipathNotNegotiated, NetworkChangeHint, PathAbandonReason, PathError, PathEvent, PathId,
-    PathStats, PathStatus, PathView, ReadError, ReadableError, RecvStream, RttEstimator,
+    PathStats, PathStatus, PathView, ReadError, Reinjection, ReadableError, RecvStream, RttEstimator,
     SendDatagramError, SendStream, SetPathStatusError, ShouldTransmit, StreamAffinity, StreamEvent,
     Streams, UdpStats, WriteError,
 };

@@ -70,7 +70,7 @@ mod scheduler;
 use datagrams::DatagramState;
 pub(crate) use datagrams::max_datagram_frame_size;
 pub use datagrams::{Datagrams, SendDatagramError};
-pub use scheduler::{DatagramScheduler, PathView};
+pub use scheduler::{DatagramScheduler, PathView, Reinjection};
 
 mod mtud;
 mod pacing;
@@ -263,6 +263,12 @@ pub struct Connection {
     datagrams: DatagramState,
     /// Picks the path of each unpinned datagram, see [`Self::set_datagram_scheduler`]
     datagram_scheduler: Option<Box<dyn DatagramScheduler>>,
+    /// See [`Self::set_reinjection`]
+    reinjection: Option<Reinjection>,
+    /// Stream frames to copy onto another path than the one that sent them
+    reinject_queue: Vec<(PathId, frame::StreamMeta)>,
+    /// The path that took copies in the current [`Self::poll_transmit_on_path`]
+    reinjected_on: Option<PathId>,
     /// The scheduler's view of the paths, kept to reuse its allocation
     path_views: Vec<PathView>,
     /// The head datagram (by its sequence number in the unpinned queue) and its picked path
@@ -438,6 +444,9 @@ impl Connection {
             ),
             datagrams: DatagramState::new(&config),
             datagram_scheduler: None,
+            reinjection: None,
+            reinject_queue: Vec::new(),
+            reinjected_on: None,
             path_views: Vec::new(),
             scheduled_head: None,
             config,
@@ -1125,6 +1134,10 @@ impl Connection {
                 && self.peer_supports_ack_frequency();
         }
 
+        if matches!(self.reinjection, Some(Reinjection::Deadline { .. })) && self.state.is_established() {
+            self.collect_reinjections(now, false);
+        }
+
         let mut next_path_id = self.paths.first_entry().map(|e| *e.key());
         while let Some(path_id) = next_path_id {
             if !connection_close_pending
@@ -1138,14 +1151,21 @@ impl Connection {
             }
 
             let info = self.scheduling_info(path_id);
-            if let Some(transmit) = self.poll_transmit_on_path(
+            let transmit = self.poll_transmit_on_path(
                 now,
                 buf,
                 path_id,
                 max_datagrams,
                 &info,
                 connection_close_pending,
-            ) {
+            );
+            if self.reinjected_on.take() == Some(path_id) {
+                // The packets that carry the copies are not copied back (xquic's
+                // XQC_MP_PKT_REINJECTED): reinjection skips what this path built so far.
+                let pns = self.spaces[SpaceId::Data].for_path(path_id);
+                pns.reinject_next = pns.next_packet_number;
+            }
+            if let Some(transmit) = transmit {
                 #[cfg(test)]
                 {
                     self.partial_stats.transmits_tx += 1;
@@ -1168,6 +1188,16 @@ impl Connection {
             buf.is_empty(),
             "there was data in the buffer, but it was not sent"
         );
+
+        // Idle reinjection: nothing else to send, copy what is in flight. Once per packet, so
+        // a second pass finds nothing new and does not recurse.
+        if !connection_close_pending
+            && self.reinjection == Some(Reinjection::Idle)
+            && self.state.is_established()
+            && self.collect_reinjections(now, true)
+        {
+            return self.poll_transmit(now, max_datagrams, buf);
+        }
 
         if self.state.is_established() {
             // Try MTU probing now
@@ -1353,6 +1383,13 @@ impl Connection {
             }
             return None;
         };
+
+        if !self.reinject_queue.is_empty()
+            && scheduling_info.can_send_data
+            && scheduling_info.status_allows_data
+        {
+            self.reinject_onto(path_id);
+        }
 
         // Whether the last packet in the datagram must be padded so the datagram takes up
         // an exact size. An earlier space can decide to not fill an entire datagram and
@@ -7168,6 +7205,80 @@ impl Connection {
         self.scheduled_head = None;
     }
 
+    /// Sets the reinjection policy: unacked stream data copied onto another path, which
+    /// counts the copies in [`PathStats::reinject_tx_bytes`]
+    ///
+    /// Only stream data is copied, and only while another path can send it.
+    pub fn set_reinjection(&mut self, reinjection: Option<Reinjection>) {
+        self.reinjection = reinjection;
+        self.reinject_queue.clear();
+    }
+
+    /// Queues the stream frames of the in-flight packets to copy: those past the deadline,
+    /// or with `all` every one. Each packet is looked at once. Returns whether it queued any.
+    fn collect_reinjections(&mut self, now: Instant, all: bool) -> bool {
+        let usable = |id: &PathId, p: &PathState| {
+            self.remote_cids.contains_key(id) && !self.abandoned_paths.contains(id) && p.data.validated
+        };
+        if self.paths.iter().filter(|(id, p)| usable(id, p)).count() < 2 {
+            self.reinject_queue.clear();
+            return false;
+        }
+        let deadline = match self.reinjection {
+            Some(Reinjection::Deadline { srtt_factor, hard, lower }) if !all => {
+                let min_srtt = (self.paths.iter())
+                    .filter(|(id, p)| usable(id, p))
+                    .map(|(_, p)| p.data.rtt.get())
+                    .min()
+                    .unwrap_or_default();
+                min_srtt.mul_f64(srtt_factor).min(hard).max(lower)
+            }
+            _ => Duration::ZERO,
+        };
+        let before = self.reinject_queue.len();
+        let space = &mut self.spaces[SpaceId::Data];
+        for (&path_id, pns) in space.number_spaces.iter_mut() {
+            if self.abandoned_paths.contains(&path_id) {
+                continue;
+            }
+            let mut next = pns.reinject_next;
+            for (pn, p) in pns.sent_packets.iter_range(pns.reinject_next..u64::MAX) {
+                if !all && now.saturating_duration_since(p.time_sent) < deadline {
+                    break;
+                }
+                next = pn + 1;
+                if p.size != 0 {
+                    self.reinject_queue.extend(p.stream_frames.iter().map(|f| (path_id, f.clone())));
+                }
+            }
+            pns.reinject_next = next;
+        }
+        self.reinject_queue.len() > before
+    }
+
+    /// Hands the streams the queued copies that `path_id` did not send, about as many as fit
+    /// in its congestion window: retransmissions go first in the packet it builds next.
+    fn reinject_onto(&mut self, path_id: PathId) {
+        let data = self.path_data(path_id);
+        let room = data.congestion.window().saturating_sub(data.in_flight.bytes);
+        if room < u64::from(data.current_mtu()) {
+            return;
+        }
+        let (streams, mut bytes) = (&mut self.streams, 0);
+        self.reinject_queue.retain(|(from, f)| {
+            if *from == path_id || bytes >= room {
+                return true;
+            }
+            bytes += f.offsets.end - f.offsets.start;
+            streams.retransmit(f.clone());
+            false
+        });
+        if bytes > 0 {
+            self.reinjected_on = Some(path_id);
+            self.path_stats.get_mut(path_id).reinject_tx_bytes += bytes;
+        }
+    }
+
     /// Whether the scheduler picks paths: there is one, and more than one path to pick
     fn scheduling(&self) -> bool {
         self.datagram_scheduler.is_some() && self.paths.len() > 1
@@ -7352,10 +7463,16 @@ impl Connection {
 
     /// Handle new path status information: PATH_STATUS_AVAILABLE, PATH_STATUS_BACKUP
     fn on_path_status(&mut self, path_id: PathId, status: PathStatus, status_seq_no: VarInt) {
-        if let Some(path) = self.paths.get_mut(&path_id) {
-            path.data.status.remote_update(status, status_seq_no);
-        } else {
-            debug!("PATH_STATUS_AVAILABLE received unknown path {:?}", path_id);
+        let fresh = match self.paths.get_mut(&path_id) {
+            Some(path) => path.data.status.remote_update(status, status_seq_no),
+            None => {
+                debug!("PATH_STATUS_AVAILABLE received unknown path {:?}", path_id);
+                true
+            }
+        };
+        // A repeated status (one we announce again, or a retransmission) is no news.
+        if !fresh {
+            return;
         }
         self.events.push_back(
             PathEvent::RemoteStatus {

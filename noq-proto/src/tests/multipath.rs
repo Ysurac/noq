@@ -1511,6 +1511,81 @@ fn datagram_scheduler_picks_path() -> TestResult {
     Ok(())
 }
 
+/// Opens a second available path and sets `r` on the client.
+fn reinjection_pair(r: crate::Reinjection) -> Result<(ConnPair, PathId), Box<dyn std::error::Error>> {
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let server_addr = pair.routes.public_server_addr();
+    let second = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    pair.drive();
+    assert_matches!(
+        pair.poll(Client),
+        Some(Event::Path(PathEvent::Established { id })) if id == second
+    );
+    pair.conn_mut(Client).set_reinjection(Some(r));
+    Ok((pair, second))
+}
+
+fn send_uni(pair: &mut ConnPair, msg: &'static [u8]) -> Result<crate::StreamId, Box<dyn std::error::Error>> {
+    let stream = pair.streams(Client).open(Dir::Uni).unwrap();
+    pair.send_stream(Client, stream).write(msg)?;
+    pair.send_stream(Client, stream).finish()?;
+    Ok(stream)
+}
+
+fn reinjected(pair: &mut ConnPair) -> u64 {
+    (0..4)
+        .filter_map(|p| pair.path_stats(Client, PathId(p)))
+        .map(|s| s.reinject_tx_bytes)
+        .sum()
+}
+
+#[test]
+fn reinjection_idle_copies_onto_the_other_path() -> TestResult {
+    let _guard = subscribe();
+    let (mut pair, second) = reinjection_pair(crate::Reinjection::Idle)?;
+    const MSG: &[u8] = b"copied onto the other path";
+    let stream = send_uni(&mut pair, MSG)?;
+    pair.drive();
+    assert_eq!(
+        pair.path_stats(Client, second).unwrap().reinject_tx_bytes,
+        MSG.len() as u64,
+        "path 0 sent it, the idle sender copied it onto the second path"
+    );
+    assert_eq!(pair.streams(Server).accept(Dir::Uni), Some(stream));
+    let mut recv = pair.recv_stream(Server, stream);
+    let mut chunks = recv.read(true)?;
+    assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == MSG);
+    assert_matches!(chunks.next(usize::MAX), Ok(None), "delivered once");
+    let _ = chunks.finalize();
+    Ok(())
+}
+
+#[test]
+fn reinjection_deadline_waits_for_the_deadline() -> TestResult {
+    let _guard = subscribe();
+    let (mut pair, second) = reinjection_pair(crate::Reinjection::Deadline {
+        srtt_factor: 1.1,
+        hard: Duration::from_millis(500),
+        lower: Duration::from_millis(20),
+    })?;
+    // Sent on path 0 and not past the deadline yet: no copy.
+    let stream = send_uni(&mut pair, b"late on path 0")?;
+    pair.drive_client();
+    assert_eq!(reinjected(&mut pair), 0);
+
+    // It is lost: past the deadline, path 1 sends a copy.
+    pair.server.inbound.clear();
+    pair.time += Duration::from_millis(30);
+    pair.drive();
+    assert_eq!(pair.path_stats(Client, second).unwrap().reinject_tx_bytes, 14);
+    assert_eq!(pair.streams(Server).accept(Dir::Uni), Some(stream));
+    Ok(())
+}
+
 #[test]
 fn stream_affinity_selects_second_available_path() -> TestResult {
     let _guard = subscribe();
@@ -2367,6 +2442,16 @@ fn late_ack_does_not_extend_path_idle_timeout() {
     );
 }
 
+/// The next event that is not a [`PathEvent::RemoteStatus`]
+fn poll_past_status(pair: &mut ConnPair, side: crate::Side) -> Option<Event> {
+    loop {
+        match pair.poll(side) {
+            Some(Event::Path(PathEvent::RemoteStatus { .. })) => continue,
+            e => return e,
+        }
+    }
+}
+
 /// Tests NAT traversal manages to open a 2nd path.
 #[test]
 fn test_simple_nat_traveral_opens_path() -> TestResult {
@@ -2400,7 +2485,8 @@ fn test_simple_nat_traveral_opens_path() -> TestResult {
     let event = pair.poll(Client).expect("should have event");
     assert_matches!(event, Event::Path(PathEvent::Established { .. }));
 
-    let event = pair.poll(Server).expect("should have event");
+    // The client announces its Backup status on the path once it is established.
+    let event = poll_past_status(&mut pair, Server).expect("should have event");
     assert_matches!(event, Event::Path(PathEvent::Established { .. }));
 
     Ok(())
@@ -2458,7 +2544,8 @@ fn test_simple_nat_traversal_challenge_with_response() -> TestResult {
     let event = pair.poll(Client).expect("should have event");
     assert_matches!(event, Event::Path(PathEvent::Established { .. }));
 
-    let event = pair.poll(Server).expect("should have event");
+    // The client announces its Backup status on the path once it is established.
+    let event = poll_past_status(&mut pair, Server).expect("should have event");
     assert_matches!(event, Event::Path(PathEvent::Established { .. }));
 
     Ok(())
@@ -2508,7 +2595,8 @@ fn test_hard_nat_client_opens_path() -> TestResult {
     let event = pair.poll(Client).expect("should have event");
     assert_matches!(event, Event::Path(PathEvent::Established { .. }));
 
-    let event = pair.poll(Server).expect("should have event");
+    // The client announces its Backup status on the path once it is established.
+    let event = poll_past_status(&mut pair, Server).expect("should have event");
     assert_matches!(event, Event::Path(PathEvent::Established { .. }));
 
     Ok(())
@@ -2558,7 +2646,8 @@ fn test_hard_nat_server_opens_path() -> TestResult {
     let event = pair.poll(Client).expect("should have event");
     assert_matches!(event, Event::Path(PathEvent::Established { .. }));
 
-    let event = pair.poll(Server).expect("should have event");
+    // The client announces its Backup status on the path once it is established.
+    let event = poll_past_status(&mut pair, Server).expect("should have event");
     assert_matches!(event, Event::Path(PathEvent::Established { .. }));
 
     Ok(())
@@ -2603,7 +2692,8 @@ fn test_peer_may_probe() -> TestResult {
     let event = pair.poll(Client).expect("should have event");
     assert_matches!(event, Event::Path(PathEvent::Established { .. }));
 
-    let event = pair.poll(Server).expect("should have event");
+    // The client announces its Backup status on the path once it is established.
+    let event = poll_past_status(&mut pair, Server).expect("should have event");
     assert_matches!(event, Event::Path(PathEvent::Established { .. }));
 
     Ok(())

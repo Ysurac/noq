@@ -21,6 +21,25 @@ pub trait DatagramScheduler: Send + Sync + Debug + 'static {
     fn pick(&mut self, now: Instant, paths: &[PathView], datagram: &[u8]) -> Option<PathId>;
 }
 
+/// Copies of unacked stream data sent on another path than the one that carried them,
+/// xquic's reinjection, see
+/// [`Connection::set_reinjection`](super::Connection::set_reinjection)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Reinjection {
+    /// Data still unacked max(min(`srtt_factor` × the lowest smoothed RTT, `hard`), `lower`)
+    /// after it was sent
+    Deadline {
+        /// Multiple of the lowest smoothed RTT of the validated paths
+        srtt_factor: f64,
+        /// Upper clamp of the deadline
+        hard: Duration,
+        /// Lower clamp of the deadline
+        lower: Duration,
+    },
+    /// All unacked data, once there is nothing else to send
+    Idle,
+}
+
 /// What a [`DatagramScheduler`] knows of a path
 #[derive(Debug, Clone, Copy, Default)]
 #[non_exhaustive]

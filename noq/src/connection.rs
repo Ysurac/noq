@@ -823,6 +823,14 @@ impl Connection {
     }
 
     /// Sets the scheduler that picks the path of each unpinned datagram, see
+    /// [`proto::Connection::set_reinjection`]
+    pub fn set_reinjection(&self, reinjection: Option<proto::Reinjection>) {
+        self.0
+            .lock_and_wake("set_reinjection")
+            .inner
+            .set_reinjection(reinjection);
+    }
+
     /// [`proto::Connection::set_datagram_scheduler`]
     pub fn set_datagram_scheduler(&self, scheduler: Option<Box<dyn proto::DatagramScheduler>>) {
         self.0
