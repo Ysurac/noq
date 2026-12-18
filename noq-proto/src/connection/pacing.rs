@@ -851,7 +851,7 @@ mod tests {
         let mut now = start;
         let mut sent = 0;
         while now < start + RUN {
-            match pacer.delay(rtt, u64::from(mtu), mtu, now, &metrics) {
+            match pacer.delay(rtt, true, u64::from(mtu), mtu, now, &metrics) {
                 Some(wait) => now += wait.max(Duration::from_micros(1)),
                 None => {
                     pacer.on_transmit(mtu);
