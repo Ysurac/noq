@@ -2331,8 +2331,12 @@ impl Connection {
         if !self.is_multipath_negotiated() {
             return Vec::new();
         }
+        let pending = |id: &PathId| {
+            (self.spaces[SpaceId::Data].number_spaces.get(id))
+                .is_some_and(|pns| pns.pending_acks.can_send())
+        };
         (self.paths.keys())
-            .filter(|&&id| id != path_id)
+            .filter(|&&id| id != path_id && pending(&id))
             .filter(|&&id| {
                 let info = self.scheduling_info(id);
                 !(info.can_send_data && info.status_allows_data && !info.is_abandoned)
@@ -7338,15 +7342,16 @@ impl Connection {
         if !self.scheduling() {
             return;
         }
+        // Built once per pass: only the picked path's room changes while datagrams are handed out.
         let mut views = core::mem::take(&mut self.path_views);
+        views.clear();
+        views.extend(
+            self.paths
+                .iter()
+                .map(|(id, path)| self.path_view(*id, path)),
+        );
         while let Some(head) = self.datagrams.outgoing.head() {
             let head = head.data.clone();
-            views.clear();
-            views.extend(
-                self.paths
-                    .iter()
-                    .map(|(id, path)| self.path_view(*id, path)),
-            );
             let Some(pick) = self
                 .datagram_scheduler
                 .as_mut()
@@ -7354,10 +7359,15 @@ impl Connection {
             else {
                 break;
             };
-            if !views.iter().any(|v| v.id == pick && v.can_send) {
+            let Some(v) = views.iter_mut().find(|v| v.id == pick && v.can_send) else {
                 break;
-            }
+            };
             self.datagrams.outgoing.assign_head(pick);
+            // As in `path_view`: in flight plus queued for the path, plus one packet.
+            let mtu = self.paths.get(&pick).map_or(0, |p| p.data.current_mtu());
+            v.can_send =
+                v.in_flight + self.datagrams.outgoing.pinned_bytes(pick) as u64 + u64::from(mtu)
+                    <= v.cwnd;
         }
         self.path_views = views;
     }
