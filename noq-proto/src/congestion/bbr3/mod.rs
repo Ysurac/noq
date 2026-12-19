@@ -213,6 +213,17 @@ struct BbrPacket {
     round_count: u64,
 }
 
+/// The index of packet `pn` in a queue ordered by packet number. Numbers rise by one per tracked
+/// packet except at skipped numbers and untracked ACK-only packets, so `pn - front` is almost
+/// always right and spares the binary search's cache misses on a queue of a whole window.
+fn find(packets: &VecDeque<BbrPacket>, pn: u64) -> Option<usize> {
+    let guess = usize::try_from(pn.checked_sub(packets.front()?.packet_number)?).ok()?;
+    match packets.get(guess) {
+        Some(p) if p.packet_number == pn => Some(guess),
+        _ => packets.binary_search_by_key(&pn, |p| p.packet_number).ok(),
+    }
+}
+
 /// Description of a per-ack rate sample state that will allow us to determine a short term
 /// evolution of the connection equivalent to RS <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-2.2>
 #[derive(Debug, Clone, Copy)]
@@ -1881,7 +1892,7 @@ impl Bbr3 {
         self.delivered_time = Some(now);
         self.newly_acked += bytes;
         let packets = &mut self.packets[space as usize];
-        let Ok(index) = packets.binary_search_by_key(&packet_number, |p| p.packet_number) else {
+        let Some(index) = find(packets, packet_number) else {
             return;
         };
         // C.inflight drops as each packet is acknowledged, so losses the same ACK reveals, which
@@ -2031,9 +2042,7 @@ impl Bbr3 {
     ) {
         // The transport reports every lost packet, but C.lost and C.inflight count only the data
         // packets reported through `on_packet_sent`, so a lost ACK-only packet changes neither.
-        let Ok(p_index) =
-            self.packets[space as usize].binary_search_by_key(&packet_number, |p| p.packet_number)
-        else {
+        let Some(p_index) = find(&self.packets[space as usize], packet_number) else {
             return;
         };
         let lost_bytes = u64::from(lost_bytes);
@@ -2170,7 +2179,7 @@ impl Controller for Bbr3 {
     /// expires after `ROUND_COUNT_WINDOW` rounds.
     fn on_packet_discarded(&mut self, bytes: u16, packet: PacketId) {
         let packets = &mut self.packets[packet.space as usize];
-        let Ok(index) = packets.binary_search_by_key(&packet.number, |p| p.packet_number) else {
+        let Some(index) = find(packets, packet.number) else {
             return;
         };
         if let Some(p) = packets.remove(index)
@@ -2679,6 +2688,18 @@ mod test {
             }
             panic!("simulation exceeded {max_iters} iterations without reaching the target state");
         }
+    }
+
+    #[test]
+    fn find_across_a_skipped_packet_number() {
+        let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), 1200);
+        let now = Instant::now();
+        for pn in [5, 6, 8, 9] {
+            bbr.on_packet_sent(now, 1200, pn, SpaceKind::Data);
+        }
+        let q = &bbr.packets[SpaceKind::Data as usize];
+        let found: Vec<_> = (3..=10).map(|pn| find(q, pn)).collect();
+        assert_eq!(found, [None, None, Some(0), Some(1), None, Some(2), Some(3), None]);
     }
 
     #[test]
