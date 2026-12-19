@@ -56,6 +56,9 @@ const PACING_MARGIN_PERCENT: f64 = 1.0;
 
 /// equivalent to BBR.DefaultCwndGain: A constant specifying the minimum gain value that allows the
 /// sending rate to double each round (2) BBRStartupCwndGain. Used by default in most phases for
+/// Rounds the RTT variance compensation looks back (xqc_bbr2_windowed_max_rtt_win_size)
+const RTTVAR_FILTER_LEN: u64 = 5;
+
 /// BBR.cwnd_gain.
 const DEFAULT_CWND_GAIN: f64 = 2.0;
 
@@ -440,6 +443,15 @@ pub struct Bbr3 {
     /// equivalent to BBR.bdp: The estimate of the network path's BDP (Bandwidth-Delay Product),
     /// computed as: BBR.bdp = BBR.bw * BBR.min_rtt.
     bdp: u64,
+    /// xquic's BBRv2+ RTT variance compensation, see [`Bbr3Config::rttvar_compensation`]
+    rttvar_compensation: bool,
+    /// The largest RTT sample of the last [`RTTVAR_FILTER_LEN`] rounds, in microseconds
+    max_rtt_filter: MaxFilter,
+    /// The compensation applies once that maximum reaches `(1 + this) * min_rtt`: 2 until the
+    /// end of Drain, then 1 (xqc_bbr2_rtt_compensation_*thresh)
+    rttvar_thresh: f64,
+    /// The smoothed RTT of the last ACK
+    srtt: Duration,
     /// equivalent to BBR.extra_acked: A volume of data that is the estimate of the recent degree
     /// of aggregation in the network path.
     extra_acked: u64,
@@ -728,6 +740,10 @@ impl Bbr3 {
             bw: 0.0,
             min_rtt: Duration::from_secs(u64::MAX),
             bdp: 0,
+            rttvar_compensation: config.rttvar_compensation,
+            max_rtt_filter: MaxFilter::new(RTTVAR_FILTER_LEN),
+            rttvar_thresh: 2.0,
+            srtt: Duration::ZERO,
             extra_acked: 0,
             offload_budget: 0,
             max_inflight: 0,
@@ -1062,6 +1078,7 @@ impl Bbr3 {
             && (self.inflight <= self.get_inflight(1.0)
                 || self.round_count > self.drain_start_round + 3)
         {
+            self.rttvar_thresh = 1.0;
             self.enter_probe_bw(now);
         }
     }
@@ -1272,6 +1289,12 @@ impl Bbr3 {
     /// expired instead would dip every connection into ProbeRTT on its very first ACK, and so into
     /// `min_pipe_cwnd`, since `bw` is still 0.
     fn update_min_rtt(&mut self, now: Instant) {
+        if self.rttvar_compensation
+            && let Some(rs) = self.rs
+        {
+            let us = u64::try_from(rs.rtt.as_micros()).unwrap_or(u64::MAX);
+            self.max_rtt_filter.update_max(self.round_count, us);
+        }
         self.min_rtt_expired = self
             .min_rtt_stamp
             .is_some_and(|stamp| now > stamp.checked_add(self.min_rtt_filter_len).unwrap_or(stamp));
@@ -1499,8 +1522,23 @@ impl Bbr3 {
     /// equivalent to BBRUpdateMaxInflight <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.6.4.2>
     fn update_max_inflight(&mut self) {
         let mut inflight_cap = self.bdp_multiple(self.cwnd_gain);
-        inflight_cap += self.extra_acked;
+        inflight_cap += self.extra_acked + self.rttvar_cwnd();
         self.max_inflight = self.quantization_budget(inflight_cap);
+    }
+
+    /// xqc_bbr2_compensate_cwnd_for_rttvar: while the RTT has recently swung well above its
+    /// minimum, room for what the bottleneck delivers over the smoothed RTT's excess, so a
+    /// receiver that ACKs in bursts does not hold the window at a BDP measured between bursts.
+    fn rttvar_cwnd(&self) -> u64 {
+        if !self.rttvar_compensation || self.min_rtt == Duration::from_secs(u64::MAX) {
+            return 0;
+        }
+        // In microseconds, as xquic, so the threshold is exact.
+        let max_rtt_us = self.max_rtt_filter.get_max() as f64;
+        if max_rtt_us < (1.0 + self.rttvar_thresh) * self.min_rtt.as_micros() as f64 {
+            return 0;
+        }
+        (self.bw * self.srtt.saturating_sub(self.min_rtt).as_secs_f64()) as u64
     }
 
     /// equivalent to BBRQuantizationBudget <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.6.4.2-2>
@@ -1885,8 +1923,9 @@ impl Bbr3 {
         packet_number: u64,
         space: SpaceKind,
         _app_limited: bool,
-        _rtt: &RttEstimator,
+        rtt: &RttEstimator,
     ) {
+        self.srtt = rtt.get();
         self.check_recovery_done(sent);
         self.delivered += bytes;
         self.delivered_time = Some(now);
@@ -2337,6 +2376,7 @@ pub struct Bbr3Config {
     drain_pacing_gain: Option<f64>,
     pacing_margin_percent: Option<f64>,
     default_cwnd_gain: Option<f64>,
+    rttvar_compensation: bool,
 }
 
 impl Bbr3Config {
@@ -2348,6 +2388,14 @@ impl Bbr3Config {
     /// a large initial MTU cannot leave the first datagram blocked.
     pub fn initial_window(&mut self, value: u64) -> &mut Self {
         self.initial_window = value;
+        self
+    }
+
+    /// Adds xquic's BBRv2+ RTT variance compensation to the window: `bw * (srtt - min_rtt)`
+    /// while the largest RTT of the last 5 rounds is at least twice the minimum (three times
+    /// in Startup). Off by default; mqvpn turns it on.
+    pub fn rttvar_compensation(&mut self, on: bool) -> &mut Self {
+        self.rttvar_compensation = on;
         self
     }
 
@@ -2375,6 +2423,7 @@ impl Default for Bbr3Config {
             drain_pacing_gain: None,
             pacing_margin_percent: None,
             default_cwnd_gain: None,
+            rttvar_compensation: false,
         }
     }
 }
@@ -2706,6 +2755,35 @@ mod test {
     }
 
     #[test]
+    fn rttvar_compensation_follows_xquic() {
+        let mut config = Bbr3Config::default();
+        config.rttvar_compensation(true);
+        let mut bbr3 = Bbr3::new(Arc::new(config), 1500);
+        assert_eq!(bbr3.rttvar_cwnd(), 0, "no min RTT yet");
+        bbr3.min_rtt = Duration::from_micros(100);
+        bbr3.srtt = Duration::from_micros(300);
+        bbr3.bw = 1e9; // bytes/s
+        bbr3.max_rtt_filter.update_max(0, 299);
+        assert_eq!(
+            bbr3.rttvar_cwnd(),
+            0,
+            "Startup: the max must reach 3 x min_rtt"
+        );
+        bbr3.max_rtt_filter.update_max(0, 300);
+        assert_eq!(bbr3.rttvar_cwnd(), 200_000, "bw * (srtt - min_rtt)");
+        bbr3.rttvar_thresh = 1.0;
+        bbr3.max_rtt_filter = MaxFilter::new(RTTVAR_FILTER_LEN);
+        bbr3.max_rtt_filter.update_max(0, 200);
+        assert_eq!(
+            bbr3.rttvar_cwnd(),
+            200_000,
+            "after Drain, 2 x min_rtt is enough"
+        );
+        bbr3.rttvar_compensation = false;
+        assert_eq!(bbr3.rttvar_cwnd(), 0, "off");
+    }
+
+    #[test]
     fn test_probe_rng() {
         let seed: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         let config = Bbr3Config {
@@ -2720,6 +2798,7 @@ mod test {
             drain_pacing_gain: None,
             pacing_margin_percent: None,
             default_cwnd_gain: None,
+            rttvar_compensation: false,
         };
         let mut bbr3 = Bbr3::new(Arc::new(config), 2500);
         bbr3.pick_probe_wait();
