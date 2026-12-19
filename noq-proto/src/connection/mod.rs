@@ -1505,6 +1505,21 @@ impl Connection {
             );
         }
 
+        // With a scheduler, a path at its window is assigned no datagrams, so it finds nothing
+        // to send although datagrams wait: that is the window, not the application, limiting
+        // it. Called application-limited, BBR's Startup never ends without loss.
+        if last_packet_number.is_none()
+            && !send_blocked
+            && self.scheduling()
+            && self.datagrams.outgoing.head().is_some()
+        {
+            let path = self.path_data(path_id);
+            if path.in_flight.bytes + u64::from(path.current_mtu()) > path.congestion.window() {
+                cwnd_blocked = true;
+                send_blocked = true;
+            }
+        }
+
         let path = self.path_data_mut(path_id);
 
         path.app_limited = last_packet_number.is_none() && !send_blocked;

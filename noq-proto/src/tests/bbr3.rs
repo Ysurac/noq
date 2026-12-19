@@ -3,13 +3,17 @@
 //! These tests exercise the controller through the transport's own call order (sends, empty
 //! polls, ACK processing and loss detection) instead of calling the controller directly.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+
+use bytes::Bytes;
+use testresult::TestResult;
 
 use super::util::{
     BwLimitConfig, BwLimitedRouting, ConnPair, ConnPairBuilder, Pair, min_opt, subscribe,
 };
 use crate::{
-    Dir, Duration, Instant, PathId, Side::*, StreamId, WriteError, congestion::Bbr3Config,
+    Dir, Duration, FourTuple, Instant, PathId, PathStatus, Side::*, StreamId, WriteError,
+    congestion::Bbr3Config,
 };
 
 /// One-way latency of the simulated links, for a 40 ms round trip.
@@ -441,4 +445,73 @@ fn late_datagram_undoes_the_loss_response() {
         (lowest as f64) < 0.8 * before as f64,
         "a real loss left cwnd at {lowest} of {before}"
     );
+}
+
+/// Hands each datagram to the first usable path with room in its window.
+#[derive(Debug)]
+struct FirstWithRoom;
+
+impl crate::DatagramScheduler for FirstWithRoom {
+    fn pick(&mut self, _now: Instant, paths: &[crate::PathView], _d: &[u8]) -> Option<PathId> {
+        paths.iter().find(|p| p.usable && p.can_send).map(|p| p.id)
+    }
+}
+
+/// Two paths fed by a scheduler from a full datagram queue leave Startup without loss.
+///
+/// A path at its window is assigned no datagrams, so it finds nothing of its own to send. That
+/// is the window limiting it, not the application: called application-limited, every sample
+/// was, and Startup, which only ends on non-application-limited samples or on loss, never
+/// ended. BBR then paced at 2.77 times the bandwidth and kept a window's worth queued.
+/// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.1.1>
+#[test]
+fn scheduled_paths_at_their_window_leave_startup() -> TestResult {
+    let _guard = subscribe();
+    let mut builder = bbr3_pair_builder(LINK_RATE).enable_multipath();
+    builder
+        .client_transport_cfg
+        .datagram_send_buffer_size(1 << 20);
+    builder
+        .server_transport_cfg
+        .datagram_receive_buffer_size(Some(16 << 20));
+    let mut pair = builder.connect();
+    let server_addr = pair.routes.public_server_addr();
+    let second = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    pair.drive();
+    pair.conn_mut(Client)
+        .set_datagram_scheduler(Some(Box::new(FirstWithRoom)));
+
+    let datagram = Bytes::from(vec![0; 1000]);
+    let mut out = vec![Bytes::new(); 1024];
+    let end = pair.time + Duration::from_secs(5);
+    while pair.time < end {
+        while pair.datagrams(Client).send_buffer_space() > 2 * datagram.len() {
+            pair.datagrams(Client).send(datagram.clone(), false)?;
+        }
+        let deadline = pair.time + Duration::from_millis(5);
+        drive_until(&mut pair, deadline, &mut Vec::new());
+        while pair.datagrams(Server).recv_many(&mut out) > 0 {}
+    }
+
+    for path in [PathId::ZERO, second] {
+        let metrics = pair
+            .conn(Client)
+            .congestion_state(path)
+            .expect("path exists")
+            .metrics();
+        let (pacing, bw) = (
+            metrics.pacing_rate.expect("BBRv3 reports a pacing rate"),
+            metrics.bandwidth_estimate.expect("a bandwidth sample") / 8,
+        );
+        // Startup paces at 2.77 times the bandwidth, ProbeBW at 1.25 at most.
+        assert!(
+            pacing < 2 * bw,
+            "path {path}: pacing {pacing} B/s on a {bw} B/s estimate, still in Startup"
+        );
+    }
+    Ok(())
 }
