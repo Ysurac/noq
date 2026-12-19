@@ -1592,8 +1592,16 @@ impl Bbr3 {
     /// xqc_bbr2_compensate_cwnd_for_rttvar: while the RTT has recently swung well above its
     /// minimum, room for what the bottleneck delivers over the smoothed RTT's excess, so a
     /// receiver that ACKs in bursts does not hold the window at a BDP measured between bursts.
+    ///
+    /// Not in Startup, unlike xquic: a flow carrying a tunnel is often app-limited, and a
+    /// window this large keeps it so, which skips the full-bandwidth check. A newcomer then
+    /// stays in Startup at 2.77x next to flows in ProbeBW and takes two thirds of a shared
+    /// bottleneck. xquic's flows never leave Startup in that case, all alike, so they share.
     fn rttvar_cwnd(&self) -> u64 {
-        if !self.rttvar_compensation || self.min_rtt == Duration::from_secs(u64::MAX) {
+        if !self.rttvar_compensation
+            || !self.full_bw_reached
+            || self.min_rtt == Duration::from_secs(u64::MAX)
+        {
             return 0;
         }
         // In microseconds, as xquic, so the threshold is exact.
@@ -2467,7 +2475,7 @@ impl Bbr3Config {
 
     /// Adds xquic's BBRv2+ RTT variance compensation to the window: `bw * (srtt - min_rtt)`
     /// while the largest RTT of the last 5 rounds is at least twice the minimum (three times
-    /// in Startup). Off by default; mqvpn turns it on.
+    /// until Drain ends), from the end of Startup on. Off by default; mqvpn turns it on.
     pub fn rttvar_compensation(&mut self, on: bool) -> &mut Self {
         self.rttvar_compensation = on;
         self
@@ -2899,11 +2907,15 @@ mod test {
         bbr3.min_rtt = Duration::from_micros(100);
         bbr3.srtt = Duration::from_micros(300);
         bbr3.bw = 1e9; // bytes/s
+        bbr3.max_rtt_filter.update_max(0, 300);
+        assert_eq!(bbr3.rttvar_cwnd(), 0, "not in Startup");
+        bbr3.full_bw_reached = true;
+        bbr3.max_rtt_filter = MaxFilter::new(RTTVAR_FILTER_LEN);
         bbr3.max_rtt_filter.update_max(0, 299);
         assert_eq!(
             bbr3.rttvar_cwnd(),
             0,
-            "Startup: the max must reach 3 x min_rtt"
+            "until Drain ends, the max must reach 3 x min_rtt"
         );
         bbr3.max_rtt_filter.update_max(0, 300);
         assert_eq!(bbr3.rttvar_cwnd(), 200_000, "bw * (srtt - min_rtt)");
