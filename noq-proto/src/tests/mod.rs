@@ -2925,6 +2925,24 @@ fn datagram_batch_send_rejects_oversized() {
     assert_eq!(pair.server_datagrams(server_ch).recv_many(&mut out), 0);
 }
 
+/// With `datagram_send_buffer_delay`, the send buffer holds what the paths send in that time:
+/// right after the handshake, an initial window over a 20 ms RTT, so its 64-datagram floor.
+#[test]
+fn datagram_send_buffer_follows_path_rate() {
+    let _guard = subscribe();
+
+    const SIZE: usize = 8 << 20;
+    let space = [None, Some(Duration::from_millis(50))].map(|delay| {
+        let mut builder = ConnPair::builder().with_latency(Duration::from_millis(10));
+        builder.client_transport_cfg.datagram_send_buffer_size = SIZE;
+        builder.client_transport_cfg.datagram_send_buffer_delay = delay;
+        let mut pair = builder.connect();
+        pair.datagrams(Client).send_buffer_space()
+    });
+    assert!(space[0] > SIZE - 1024, "{space:?}");
+    assert!(space[1] >= 64 * 1200 && space[1] < SIZE / 8, "{space:?}");
+}
+
 /// `send_many` with `drop = false` queues datagrams until the send buffer is
 /// full, then stops and returns the number queued, leaving the rest for the
 /// caller to retry.

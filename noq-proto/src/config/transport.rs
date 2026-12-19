@@ -54,6 +54,7 @@ pub struct TransportConfig {
     pub(crate) allow_spin: bool,
     pub(crate) datagram_receive_buffer_size: Option<usize>,
     pub(crate) datagram_send_buffer_size: usize,
+    pub(crate) datagram_send_buffer_delay: Option<Duration>,
     #[cfg(test)]
     pub(crate) deterministic_packet_numbers: bool,
     #[cfg(test)]
@@ -334,6 +335,18 @@ impl TransportConfig {
         self
     }
 
+    /// Limit the outgoing datagram buffer to what the paths send in `value`
+    ///
+    /// The limit follows each usable path's congestion controller bandwidth estimate, or its
+    /// window over its RTT when the controller has none, and is updated on every ACK. It stays
+    /// between 64 full-size datagrams and [`Self::datagram_send_buffer_size`]. This bounds the
+    /// queueing delay datagrams see before they are sent, as xquic's
+    /// `max_dgram_unsent_delay_ms` does. `None` (the default) keeps the fixed size.
+    pub fn datagram_send_buffer_delay(&mut self, value: Option<Duration>) -> &mut Self {
+        self.datagram_send_buffer_delay = value;
+        self
+    }
+
     /// Whether to force every packet number to be used
     ///
     /// By default, packet numbers are occasionally skipped to ensure peers aren't ACKing packets
@@ -609,6 +622,7 @@ impl Default for TransportConfig {
             allow_spin: true,
             datagram_receive_buffer_size: Some(STREAM_RWND as usize),
             datagram_send_buffer_size: 1024 * 1024,
+            datagram_send_buffer_delay: None,
             #[cfg(test)]
             deterministic_packet_numbers: false,
             #[cfg(test)]
@@ -660,6 +674,7 @@ impl fmt::Debug for TransportConfig {
             allow_spin,
             datagram_receive_buffer_size,
             datagram_send_buffer_size,
+            datagram_send_buffer_delay,
             #[cfg(test)]
                 deterministic_packet_numbers: _,
             #[cfg(test)]
@@ -705,6 +720,7 @@ impl fmt::Debug for TransportConfig {
             .field("allow_spin", allow_spin)
             .field("datagram_receive_buffer_size", datagram_receive_buffer_size)
             .field("datagram_send_buffer_size", datagram_send_buffer_size)
+            .field("datagram_send_buffer_delay", datagram_send_buffer_delay)
             // congestion_controller_factory not debug
             .field("enable_segmentation_offload", enable_segmentation_offload)
             .field("address_discovery_role", address_discovery_role)

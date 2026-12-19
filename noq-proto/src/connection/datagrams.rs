@@ -405,7 +405,12 @@ impl DatagramBuffer {
 
     /// Bookkeeping overhead of each queued datagram, counted against the buffer size along with
     /// its payload.
-    const OVERHEAD: usize = size_of::<Datagram>();
+    pub(super) const OVERHEAD: usize = size_of::<Datagram>();
+
+    /// Sets the limit on [`Self::memory_used`]. Datagrams queued beyond it stay queued.
+    pub(super) fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity;
+    }
 
     /// Whether a `len`-byte payload fits once the buffer is empty
     fn fits_when_empty(&self, len: usize) -> bool {

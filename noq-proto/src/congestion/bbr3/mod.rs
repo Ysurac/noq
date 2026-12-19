@@ -2699,7 +2699,10 @@ mod test {
         }
         let q = &bbr.packets[SpaceKind::Data as usize];
         let found: Vec<_> = (3..=10).map(|pn| find(q, pn)).collect();
-        assert_eq!(found, [None, None, Some(0), Some(1), None, Some(2), Some(3), None]);
+        assert_eq!(
+            found,
+            [None, None, Some(0), Some(1), None, Some(2), Some(3), None]
+        );
     }
 
     #[test]

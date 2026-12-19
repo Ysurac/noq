@@ -3189,6 +3189,7 @@ impl Connection {
         path_data
             .congestion
             .on_end_acks(now, in_flight, app_limited, largest_ackd);
+        self.limit_datagram_send_buffer();
 
         // If the peer did not complete the handshake address validation the ACK could be
         // spoofed, e.g. in the Initial space. Setting the pto_count back to 0 removes the
@@ -7309,6 +7310,36 @@ impl Connection {
             self.reinjected_on = Some(path_id);
             self.path_stats.get_mut(path_id).reinject_tx_bytes += bytes;
         }
+    }
+
+    /// Limits the datagram send buffer to what the usable paths send in
+    /// [`TransportConfig::datagram_send_buffer_delay`], at least 64 full-size datagrams (xquic's
+    /// `XQC_DGRAM_UNSENT_MIN_PACKETS`).
+    fn limit_datagram_send_buffer(&mut self) {
+        let Some(delay) = self.config.datagram_send_buffer_delay else {
+            return;
+        };
+        let (mut bytes_per_s, mut mtu) = (0u128, 0);
+        for (id, path) in &self.paths {
+            let data = &path.data;
+            if self.abandoned_paths.contains(id) || !data.validated {
+                continue;
+            }
+            mtu = mtu.max(usize::from(data.current_mtu()));
+            bytes_per_s += match data.congestion.metrics().bandwidth_estimate {
+                Some(bits_per_s) => u128::from(bits_per_s / 8),
+                None => {
+                    let rtt = data.rtt.get().as_micros().max(1);
+                    u128::from(data.congestion.window()) * 1_000_000 / rtt
+                }
+            };
+        }
+        let bytes =
+            usize::try_from(bytes_per_s * delay.as_micros() / 1_000_000).unwrap_or(usize::MAX);
+        let floor = 64 * (mtu.max(1200) + datagrams::DatagramBuffer::OVERHEAD);
+        self.datagrams
+            .outgoing
+            .set_capacity(bytes.max(floor).min(self.config.datagram_send_buffer_size));
     }
 
     /// Whether the scheduler picks paths: there is one, and more than one path to pick
