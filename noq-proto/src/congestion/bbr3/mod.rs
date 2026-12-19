@@ -59,6 +59,13 @@ const PACING_MARGIN_PERCENT: f64 = 1.0;
 /// Rounds the RTT variance compensation looks back (xqc_bbr2_windowed_max_rtt_win_size)
 const RTTVAR_FILTER_LEN: u64 = 5;
 
+/// Fast convergence: PRE_UP's pacing gain (xqc_bbr2_pacing_gain[BBR2_BW_PROBE_PRE_UP])
+const FC_PRE_UP_PACING_GAIN: f64 = 1.1;
+/// Fast convergence: an RTT rise PRE_UP tolerates (xqc_bbr2_fast_convergence_srtt_error)
+const FC_RTT_TOLERANCE: Duration = Duration::from_millis(2);
+/// Fast convergence: the RTT rise that ages the max-bw filter (..._rtt_factor)
+const FC_RTT_FACTOR: f64 = 1.25;
+
 /// BBR.cwnd_gain.
 const DEFAULT_CWND_GAIN: f64 = 2.0;
 
@@ -152,6 +159,11 @@ enum ProbeBwSubstate {
     /// Refill: sends at BBR.bw for one RTT to fill pipe before probing up
     /// equivalent to ProbeBW_REFILL <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.3>
     Refill,
+
+    /// xquic's BBRv2+ PRE_UP, with [`Bbr3Config::fast_convergence`]: one round after Refill,
+    /// pacing at 1.1x, that goes on to Up only if the round's RTT did not rise by more than
+    /// [`FC_RTT_TOLERANCE`], and back to Down otherwise.
+    PreUp,
 
     /// Acceleration: sends faster than delivery rate to probe for more bandwidth
     /// equivalent to ProbeBW_UP <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.4>
@@ -452,6 +464,11 @@ pub struct Bbr3 {
     rttvar_thresh: f64,
     /// The smoothed RTT of the last ACK
     srtt: Duration,
+    /// xquic's BBRv2+ fast convergence, see [`Bbr3Config::fast_convergence`]
+    fast_convergence: bool,
+    /// For fast convergence: the RTT of the last round and of this one, each a 1/8 EWMA of the
+    /// round's samples (srtt_in_last_round, srtt_in_current_round)
+    round_rtts: Option<[Duration; 2]>,
     /// equivalent to BBR.extra_acked: A volume of data that is the estimate of the recent degree
     /// of aggregation in the network path.
     extra_acked: u64,
@@ -744,6 +761,8 @@ impl Bbr3 {
             max_rtt_filter: MaxFilter::new(RTTVAR_FILTER_LEN),
             rttvar_thresh: 2.0,
             srtt: Duration::ZERO,
+            fast_convergence: config.fast_convergence,
+            round_rtts: None,
             extra_acked: 0,
             offload_budget: 0,
             max_inflight: 0,
@@ -828,6 +847,15 @@ impl Bbr3 {
         self.check_probe_rtt(now);
         self.advance_latest_delivery_signals();
         self.bound_bw_for_model();
+        if self.fast_convergence
+            && let Some(rs) = self.rs
+        {
+            self.round_rtts = Some(match self.round_rtts {
+                None => [rs.rtt, rs.rtt],
+                Some([_, cur]) if self.round_start => [cur, rs.rtt],
+                Some([last, cur]) => [last, (cur * 7 + rs.rtt) / 8],
+            });
+        }
     }
 
     /// equivalent to BBRUpdateLatestDeliverySignals <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.10.3-8>
@@ -891,6 +919,7 @@ impl Bbr3 {
     fn adapt_lower_bounds_from_congestion(&mut self) {
         match self.state {
             BbrState::ProbeBw(ProbeBwSubstate::Refill)
+            | BbrState::ProbeBw(ProbeBwSubstate::PreUp)
             | BbrState::ProbeBw(ProbeBwSubstate::Up)
             | BbrState::Startup => {}
             _ => {
@@ -1100,6 +1129,7 @@ impl Bbr3 {
         let state = self.state;
         match state {
             BbrState::ProbeBw(ProbeBwSubstate::Down) => {
+                self.age_max_bw_on_rtt_rise();
                 if self.maybe_enter_probe_bw_refill(now) {
                     return;
                 }
@@ -1107,11 +1137,31 @@ impl Bbr3 {
                     self.start_probe_bw_cruise();
                 }
             }
-            BbrState::ProbeBw(ProbeBwSubstate::Cruise) if self.maybe_enter_probe_bw_refill(now) => {
+            BbrState::ProbeBw(ProbeBwSubstate::Cruise) => {
+                self.age_max_bw_on_rtt_rise();
+                self.maybe_enter_probe_bw_refill(now);
             }
             BbrState::ProbeBw(ProbeBwSubstate::Refill) if self.round_start => {
-                self.check_probe_loss = true;
-                self.start_probe_bw_up();
+                if self.fast_convergence {
+                    self.start_round();
+                    self.pacing_gain = FC_PRE_UP_PACING_GAIN;
+                    self.cwnd_gain = self.default_cwnd_gain;
+                    self.state = BbrState::ProbeBw(ProbeBwSubstate::PreUp);
+                } else {
+                    self.check_probe_loss = true;
+                    self.start_probe_bw_up();
+                }
+            }
+            BbrState::ProbeBw(ProbeBwSubstate::PreUp) if self.round_start => {
+                if self
+                    .round_rtts
+                    .is_none_or(|[last, cur]| cur <= last + FC_RTT_TOLERANCE)
+                {
+                    self.check_probe_loss = true;
+                    self.start_probe_bw_up();
+                } else {
+                    self.start_probe_bw_down(now);
+                }
             }
             BbrState::ProbeBw(ProbeBwSubstate::Up) if self.maybe_go_down() => {
                 // No high loss, yet: a loss in the feedback round can still set this.
@@ -1119,6 +1169,19 @@ impl Bbr3 {
                 self.start_probe_bw_down(now);
             }
             _ => {}
+        }
+    }
+
+    /// Fast convergence in Cruise and Down: while this round's RTT is over 1.25x the last's, a
+    /// queue is building, so the max-bw filter drops its older cycle on every ACK and the
+    /// estimate follows what is delivered now (xqc_bbr2_advance_bw_hi_filter).
+    fn age_max_bw_on_rtt_rise(&mut self) {
+        if self.fast_convergence
+            && let Some([last, cur]) = self.round_rtts
+            && cur.as_secs_f64() > FC_RTT_FACTOR * last.as_secs_f64()
+        {
+            self.max_bw_filter.advance();
+            self.max_bw = self.max_bw_filter.get_max() as f64;
         }
     }
 
@@ -1854,9 +1917,19 @@ impl Bbr3 {
     fn pick_probe_wait(&mut self) {
         // 0 or 1
         self.rounds_since_bw_probe = self.probe_rng.random_bool(0.5) as u64;
-        self.bw_probe_wait = Duration::from_millis(
-            MIN_PROBE_WAIT_MS + self.probe_rng.random_range(0..=MAX_ADDED_PROBE_WAIT_MS),
-        );
+        self.bw_probe_wait =
+            if self.fast_convergence && self.min_rtt != Duration::from_secs(u64::MAX) {
+                // Fast convergence: every 5 to 8 rounds, never later than the default's base.
+                let rounds = 5 + self.probe_rng.random_range(0..4u32);
+                Ord::min(
+                    self.min_rtt.saturating_mul(rounds),
+                    Duration::from_millis(MIN_PROBE_WAIT_MS),
+                )
+            } else {
+                Duration::from_millis(
+                    MIN_PROBE_WAIT_MS + self.probe_rng.random_range(0..=MAX_ADDED_PROBE_WAIT_MS),
+                )
+            };
         // T_reno_bound = pick_randomly_either({62, 63})
         self.reno_rounds_bound = RENO_ROUNDS_BOUNDS[self.probe_rng.random_bool(0.5) as usize];
     }
@@ -2377,6 +2450,7 @@ pub struct Bbr3Config {
     pacing_margin_percent: Option<f64>,
     default_cwnd_gain: Option<f64>,
     rttvar_compensation: bool,
+    fast_convergence: bool,
 }
 
 impl Bbr3Config {
@@ -2396,6 +2470,16 @@ impl Bbr3Config {
     /// in Startup). Off by default; mqvpn turns it on.
     pub fn rttvar_compensation(&mut self, on: bool) -> &mut Self {
         self.rttvar_compensation = on;
+        self
+    }
+
+    /// xquic's BBRv2+ fast convergence, so flows sharing a bottleneck reach their fair share
+    /// sooner: bandwidth probes every 5 to 8 rounds (at most 2 s apart), a probe goes ahead
+    /// only if a round at 1.1x did not raise the RTT by more than 2 ms, and while cruising or
+    /// draining, an RTT up 25% on the last round ages the max-bw estimate. Off by default;
+    /// mqvpn turns it on.
+    pub fn fast_convergence(&mut self, on: bool) -> &mut Self {
+        self.fast_convergence = on;
         self
     }
 
@@ -2424,6 +2508,7 @@ impl Default for Bbr3Config {
             pacing_margin_percent: None,
             default_cwnd_gain: None,
             rttvar_compensation: false,
+            fast_convergence: false,
         }
     }
 }
@@ -2755,6 +2840,57 @@ mod test {
     }
 
     #[test]
+    fn fast_convergence_follows_xquic() {
+        let mut config = Bbr3Config::default();
+        config.fast_convergence(true);
+        let mut bbr3 = Bbr3::new(Arc::new(config), 1500);
+        let ms = Duration::from_millis;
+        let now = Instant::now();
+
+        // Probes every 5 to 8 rounds, at most 2 s apart.
+        bbr3.min_rtt = ms(10);
+        for _ in 0..20 {
+            bbr3.pick_probe_wait();
+            assert!((ms(50)..=ms(80)).contains(&bbr3.bw_probe_wait));
+        }
+        bbr3.min_rtt = ms(1000);
+        bbr3.pick_probe_wait();
+        assert_eq!(bbr3.bw_probe_wait, ms(2000));
+
+        // Refill goes to PreUp, which probes only if the RTT held.
+        bbr3.full_bw_reached = true;
+        for (rtts, after) in [
+            ([ms(10), ms(12)], ProbeBwSubstate::Up),
+            ([ms(10), ms(13)], ProbeBwSubstate::Down),
+        ] {
+            bbr3.state = BbrState::ProbeBw(ProbeBwSubstate::Refill);
+            bbr3.round_start = true;
+            bbr3.update_probe_bw_cycle_phase(0, now);
+            assert_eq!(bbr3.state, BbrState::ProbeBw(ProbeBwSubstate::PreUp));
+            assert_eq!(bbr3.pacing_gain, 1.1);
+            bbr3.round_rtts = Some(rtts);
+            bbr3.update_probe_bw_cycle_phase(0, now);
+            assert_eq!(bbr3.state, BbrState::ProbeBw(after), "{rtts:?}");
+        }
+
+        // Cruising with the RTT up 25%: the max-bw filter drops its older cycle on each ACK.
+        bbr3.state = BbrState::ProbeBw(ProbeBwSubstate::Cruise);
+        bbr3.cycle_stamp = Some(now);
+        bbr3.bw_probe_wait = ms(2000);
+        bbr3.round_start = false;
+        bbr3.max_bw_filter = Default::default();
+        bbr3.max_bw_filter.update_max(100);
+        bbr3.round_rtts = Some([ms(10), ms(12)]);
+        bbr3.update_probe_bw_cycle_phase(0, now);
+        assert_eq!(bbr3.max_bw_filter.get_max(), 100, "RTT up 20%: kept");
+        bbr3.round_rtts = Some([ms(10), ms(13)]);
+        bbr3.update_probe_bw_cycle_phase(0, now);
+        bbr3.max_bw_filter.update_max(50);
+        bbr3.update_probe_bw_cycle_phase(0, now);
+        assert_eq!(bbr3.max_bw, 50.0, "the older cycle's 100 is gone");
+    }
+
+    #[test]
     fn rttvar_compensation_follows_xquic() {
         let mut config = Bbr3Config::default();
         config.rttvar_compensation(true);
@@ -2799,6 +2935,7 @@ mod test {
             pacing_margin_percent: None,
             default_cwnd_gain: None,
             rttvar_compensation: false,
+            fast_convergence: false,
         };
         let mut bbr3 = Bbr3::new(Arc::new(config), 2500);
         bbr3.pick_probe_wait();
