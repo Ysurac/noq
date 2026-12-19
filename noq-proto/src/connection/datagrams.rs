@@ -381,6 +381,18 @@ impl DatagramBuffer {
         self.queue.front()
     }
 
+    /// Starts loading the first bytes of the `i`th unpinned datagram into the cache
+    pub(super) fn prefetch(&self, i: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(d) = self.queue.get(i) {
+            use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            // SAFETY: a prefetch is a hint that never faults, whatever the address.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(d.data.as_ptr().cast()) };
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = i;
+    }
+
     /// Moves the head unpinned datagram to the queue of `path_id`, which then sends it at
     /// its own pace: a path waiting for its pacer does not hold up the datagrams behind.
     pub(super) fn assign_head(&mut self, path_id: PathId) {

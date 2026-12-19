@@ -7411,11 +7411,13 @@ impl Connection {
                 .map(|(id, path)| self.path_view(*id, path)),
         );
         while let Some(head) = self.datagrams.outgoing.head() {
-            let head = head.data.clone();
+            // The scheduler reads the next datagram's first bytes too: the queue is long, so
+            // they are cold.
+            self.datagrams.outgoing.prefetch(1);
             let Some(pick) = self
                 .datagram_scheduler
                 .as_mut()
-                .and_then(|s| s.pick(now, &views, &head))
+                .and_then(|s| s.pick(now, &views, &head.data))
             else {
                 break;
             };
