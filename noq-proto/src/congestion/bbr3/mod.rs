@@ -1135,7 +1135,13 @@ impl Bbr3 {
         match state {
             BbrState::ProbeBw(ProbeBwSubstate::Down) => {
                 self.age_max_bw_on_rtt_rise();
-                if self.maybe_enter_probe_bw_refill(now) {
+                // Fast convergence probes again after 5 to 8 minimum RTTs, sooner than Down
+                // drains a queue: each probe then added to the last one's, and the window stayed
+                // full (48 ms of queue on 200 Mbit/s, 13 when drained first).
+                let drained = !self.fast_convergence
+                    || self.inflight <= self.get_inflight(1.0) + self.extra_acked
+                    || self.has_elapsed_in_phase(Duration::from_millis(MIN_PROBE_WAIT_MS), now);
+                if drained && self.maybe_enter_probe_bw_refill(now) {
                     return;
                 }
                 if self.maybe_update_budget_and_time_to_cruise() {
@@ -2890,8 +2896,27 @@ mod test {
         bbr3.pick_probe_wait();
         assert_eq!(bbr3.bw_probe_wait, ms(2000));
 
-        // Refill goes to PreUp, which probes only if the RTT held.
+        // Not before Down drained the queue, 10 KB in flight here, or 2 s passed.
         bbr3.full_bw_reached = true;
+        bbr3.min_rtt = ms(10);
+        bbr3.max_bw = 1e6;
+        for (inflight, waited, probes) in [
+            (100_000, ms(1000), false),
+            (10_000, ms(1000), true),
+            (100_000, ms(2001), true),
+        ] {
+            bbr3.start_probe_bw_down(now);
+            bbr3.inflight = inflight;
+            bbr3.update_probe_bw_cycle_phase(0, now + waited);
+            assert_eq!(
+                bbr3.state == BbrState::ProbeBw(ProbeBwSubstate::Refill),
+                probes,
+                "{inflight} in flight after {waited:?}"
+            );
+        }
+        bbr3.inflight = 0;
+
+        // Refill goes to PreUp, which probes only if the RTT held.
         for (rtts, after) in [
             ([ms(10), ms(12)], ProbeBwSubstate::Up),
             ([ms(10), ms(13)], ProbeBwSubstate::Down),
