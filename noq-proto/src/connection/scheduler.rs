@@ -19,6 +19,13 @@ use crate::{Instant, PathId, PathStatus};
 pub trait DatagramScheduler: Send + Sync + Debug + 'static {
     /// Picks a path for `datagram`, the payload of the DATAGRAM frame
     fn pick(&mut self, now: Instant, paths: &[PathView], datagram: &[u8]) -> Option<PathId>;
+
+    /// Whether a lost datagram may go again on two available paths of noq's choice (see
+    /// [`Connection::set_datagram_resend`](crate::Connection::set_datagram_resend)), rather than
+    /// once on the path picked here
+    fn resend_twice(&self) -> bool {
+        false
+    }
 }
 
 /// Copies of unacked stream data sent on another path than the one that carried them,

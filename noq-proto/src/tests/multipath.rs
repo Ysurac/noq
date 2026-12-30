@@ -1454,9 +1454,13 @@ fn pinned_datagram_overrides_backup_status() -> TestResult {
 
 /// Sends datagrams starting with `b'B'` on the backup path, the others on path 0
 #[derive(Debug)]
-struct ByFirstByte;
+struct ByFirstByte(bool);
 
 impl crate::DatagramScheduler for ByFirstByte {
+    fn resend_twice(&self) -> bool {
+        self.0
+    }
+
     fn pick(
         &mut self,
         _now: crate::Instant,
@@ -1492,7 +1496,7 @@ fn datagram_scheduler_picks_path() -> TestResult {
         Some(Event::Path(PathEvent::Established { id })) if id == backup
     );
     pair.conn_mut(Client)
-        .set_datagram_scheduler(Some(Box::new(ByFirstByte)));
+        .set_datagram_scheduler(Some(Box::new(ByFirstByte(false))));
 
     let dg = |pair: &mut ConnPair, p| pair.path_stats(Client, p).unwrap().frame_tx.datagram;
     let (a0, b0) = (dg(&mut pair, available), dg(&mut pair, backup));
@@ -1508,6 +1512,81 @@ fn datagram_scheduler_picks_path() -> TestResult {
         got.push(d);
     }
     assert_eq!(got.len(), 5);
+    Ok(())
+}
+
+/// A lost datagram goes again on two available paths if the scheduler allows it, else on one.
+#[test]
+fn lost_datagram_is_resent_on_two_paths() -> TestResult {
+    let _guard = subscribe();
+    for twice in [false, true] {
+        let mut pair = ConnPair::builder().enable_multipath().connect();
+        let server_addr = pair.routes.public_server_addr();
+        for status in [PathStatus::Available, PathStatus::Backup] {
+            pair.open_path(Client, FourTuple::from_remote(server_addr), status)?;
+            pair.drive();
+        }
+        pair.conn_mut(Client)
+            .set_datagram_scheduler(Some(Box::new(ByFirstByte(twice))));
+        pair.conn_mut(Client).set_datagram_resend(Some(|_| true));
+        pair.datagrams(Client)
+            .send(bytes::Bytes::from_static(b"lost"), false)?;
+        pair.drive_client();
+        pair.server.inbound.clear();
+        let ids: Vec<_> = [0u32, 1, 2].map(PathId::from).into();
+        let before = [0, 1, 2].map(|i| pair.path_stats(Client, ids[i]).unwrap().frame_tx.datagram);
+        for _ in 0..3 {
+            pair.datagrams(Client)
+                .send(bytes::Bytes::from_static(b"later"), false)?;
+            pair.drive_client();
+        }
+        pair.drive();
+        let sent = [0, 1, 2]
+            .map(|i| pair.path_stats(Client, ids[i]).unwrap().frame_tx.datagram - before[i]);
+        let mut got = 0;
+        while let Some(d) = pair.datagrams(Server).recv() {
+            got += usize::from(&d[..] == b"lost");
+        }
+        assert_eq!(got, 1 + usize::from(twice));
+        // The three later ones on the first path, and nothing on the backup path
+        assert_eq!(sent, [4, u64::from(twice), 0]);
+    }
+    Ok(())
+}
+
+/// What a closed path had in flight goes again on another one at once, not after 3 PTOs.
+#[test]
+fn a_closed_path_hands_over_what_it_had_in_flight() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let server_addr = pair.routes.public_server_addr();
+    let status = PathStatus::Available;
+    pair.open_path(Client, FourTuple::from_remote(server_addr), status)?;
+    pair.drive();
+    pair.conn_mut(Client)
+        .set_datagram_scheduler(Some(Box::new(ByFirstByte(false))));
+    pair.conn_mut(Client)
+        .set_datagram_resend(Some(|d| d[0] == b'l'));
+    // Path 0 loses both; only the first is kept.
+    for d in [&b"lost"[..], b"gone"] {
+        pair.datagrams(Client)
+            .send(bytes::Bytes::from_static(d), false)?;
+    }
+    let stream = send_uni(&mut pair, b"data")?;
+    pair.drive_client();
+    pair.server.inbound.clear();
+    let now = pair.time;
+    pair.conn_mut(Client)
+        .close_path(now, PathId::ZERO, 0u32.into())?;
+    pair.drive_client();
+    pair.drive_server();
+    assert_eq!(pair.time, now, "no timer needed");
+    assert_eq!(pair.datagrams(Server).recv().as_deref(), Some(&b"lost"[..]));
+    assert_eq!(pair.datagrams(Server).recv(), None);
+    assert_eq!(pair.streams(Server).accept(Dir::Uni), Some(stream));
+    // The late loss of the same packets sends nothing twice.
+    pair.drive();
+    assert_eq!(pair.datagrams(Server).recv(), None);
     Ok(())
 }
 
@@ -1580,6 +1659,46 @@ fn reinjection_copies_free_the_send_window_once() -> TestResult {
         pair.drive();
     }
     assert!(reinjected(&mut pair) > 0);
+    Ok(())
+}
+
+/// The path MTU shrinks: a lost datagram sent again at its old size held back all others.
+#[test]
+fn lost_datagrams_do_not_block_a_smaller_mtu() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder()
+        .enable_mtud()
+        .enable_multipath()
+        .connect();
+    pair.conn_mut(Client).set_datagram_resend(Some(|_| true));
+    pair.drive();
+    let max = pair.datagrams(Client).max_size().unwrap();
+    pair.mtu = 1250;
+    // Large ones on a path that answers nothing until the probe timeouts lower the MTU, then small
+    // ones, whose ACKs tell that the large ones are lost
+    for i in 0..130 {
+        let len = match i {
+            0..3 => Some(max),
+            3..30 => None,
+            _ => Some(100),
+        };
+        if let Some(len) = len {
+            pair.datagrams(Client)
+                .send(bytes::Bytes::from(vec![0; len]), true)?;
+        }
+        pair.time += Duration::from_millis(20);
+        pair.drive_client();
+        if i < 30 {
+            pair.server.inbound.clear();
+        }
+        pair.drive_server();
+    }
+    assert!(pair.datagrams(Client).max_size().unwrap() < max);
+    let mut got = 0;
+    while let Some(d) = pair.datagrams(Server).recv() {
+        got += usize::from(d.len() == 100);
+    }
+    assert!(got > 90, "{got} of 100");
     Ok(())
 }
 

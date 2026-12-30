@@ -1,4 +1,7 @@
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    vec::Vec,
+};
 
 use bytes::Bytes;
 use thiserror::Error;
@@ -212,6 +215,8 @@ pub(super) struct DatagramState {
     incoming: Option<DatagramBuffer>,
     pub(super) outgoing: DatagramBuffer,
     pub(super) send_blocked: bool,
+    /// See [`Connection::set_datagram_resend`]
+    pub(super) keep: Option<fn(&[u8]) -> bool>,
 }
 
 impl DatagramState {
@@ -220,6 +225,7 @@ impl DatagramState {
             incoming: config.datagram_receive_buffer_size.map(DatagramBuffer::new),
             outgoing: DatagramBuffer::new(config.datagram_send_buffer_size),
             send_blocked: false,
+            keep: None,
         }
     }
 
@@ -265,8 +271,26 @@ impl DatagramState {
             return false;
         }
 
+        if self.keep.is_some_and(|keep| keep(&datagram.data)) {
+            buf.keep_datagram(datagram.data.clone());
+        }
         buf.write_frame(datagram, stat);
         true
+    }
+
+    /// Queues lost datagrams again, in order, ahead of the others: on both `paths`, or once on
+    /// any
+    pub(super) fn resend(&mut self, lost: Vec<Bytes>, paths: Option<[PathId; 2]>) {
+        for data in lost.into_iter().rev() {
+            if let Some([a, b]) = paths {
+                let data = data.clone();
+                self.outgoing
+                    .push_front_on(Some(a), Datagram { data: data.clone() });
+                self.outgoing.push_front_on(Some(b), Datagram { data });
+            } else {
+                self.outgoing.push_front_on(None, Datagram { data });
+            }
+        }
     }
 
     pub(super) fn recv(&mut self) -> Option<Bytes> {
@@ -417,11 +441,12 @@ impl DatagramBuffer {
         self.pinned.get(&path_id).map_or(0, |e| e.1)
     }
 
-    /// Drops the datagrams pinned to a path that is gone
-    pub(super) fn drop_path(&mut self, path_id: PathId) {
-        for d in self.pinned.remove(&path_id).into_iter().flat_map(|e| e.0) {
-            self.taken(d);
-        }
+    /// Takes the datagrams pinned to a path that is gone
+    pub(super) fn take_path(&mut self, path_id: PathId) -> impl Iterator<Item = Bytes> + use<> {
+        let (gone, bytes) = self.pinned.remove(&path_id).unwrap_or_default();
+        self.count -= gone.len();
+        self.payload_bytes -= bytes;
+        gone.into_iter().map(|d| d.data)
     }
 
     /// Bookkeeping overhead of each queued datagram, counted against the buffer size along with
@@ -657,7 +682,7 @@ mod tests {
         assert_eq!(buf.pinned_bytes(a), 7);
         assert!(buf.drop_oversized(6));
         assert_eq!((buf.pinned_bytes(a), buf.pinned_bytes(b)), (0, 5));
-        buf.drop_path(b);
+        drop(buf.take_path(b));
         assert_eq!(buf.pinned_bytes(b), 0);
         assert!(buf.is_empty() && buf.memory_used() == 0);
     }

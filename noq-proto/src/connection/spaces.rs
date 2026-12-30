@@ -561,6 +561,9 @@ pub(super) struct SentPacket {
     ///
     /// The actual application data is stored with the stream state.
     pub(super) stream_frames: frame::StreamMetaVec,
+    /// Datagrams to queue again if the packet is lost, see
+    /// [`Connection::set_datagram_resend`](super::Connection::set_datagram_resend)
+    pub(super) datagrams: frame::DatagramVec,
 }
 
 /// Represents one or more packets that are deemed lost.
@@ -1648,7 +1651,9 @@ mod test {
     fn sent_packet_size() {
         // The tracking state of sent packets should be minimal, and not grow
         // over time.
-        assert!(size_of::<SentPacket>() <= 128);
+        // 40 bytes of it are the datagram to resend, inline: boxed, it cost an allocation per
+        // packet.
+        assert!(size_of::<SentPacket>() <= 168);
     }
 
     #[test]

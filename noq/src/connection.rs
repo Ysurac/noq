@@ -840,6 +840,14 @@ impl Connection {
             .set_datagram_scheduler(scheduler);
     }
 
+    /// [`proto::Connection::set_datagram_resend`]
+    pub fn set_datagram_resend(&self, keep: Option<fn(&[u8]) -> bool>) {
+        self.0
+            .lock_and_wake("set_datagram_resend")
+            .inner
+            .set_datagram_resend(keep);
+    }
+
     /// Returns path statistics
     pub fn path_stats(&self, path_id: PathId) -> Option<PathStats> {
         self.0.lock_without_waking("path_stats").path_stats(path_id)

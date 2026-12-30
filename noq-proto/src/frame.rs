@@ -1352,6 +1352,8 @@ impl Encodable for StreamMetaEncoder {
 
 /// A vector of [`StreamMeta`] with optimization for the single element case
 pub(crate) type StreamMetaVec = TinyVec<[StreamMeta; 1]>;
+/// Payloads of DATAGRAM frames; most packets carry one
+pub(crate) type DatagramVec = TinyVec<[Bytes; 1]>;
 
 #[derive(Debug, Clone, derive_more::Display)]
 #[cfg_attr(test, derive(Arbitrary, PartialEq, Eq))]

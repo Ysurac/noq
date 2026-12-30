@@ -2932,6 +2932,32 @@ fn datagram_send_recv() {
 }
 
 #[test]
+fn lost_datagram_is_resent_if_kept() {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().connect();
+    pair.conn_mut(Client)
+        .set_datagram_resend(Some(|d| d[0] == b'k'));
+    let send = |pair: &mut ConnPair, d: &'static [u8]| {
+        pair.datagrams(Client).send(d.into(), false).unwrap();
+        pair.drive_client();
+    };
+    for lost in [b"keep".as_slice(), b"drop"] {
+        send(&mut pair, lost);
+    }
+    pair.server.inbound.clear();
+    for later in [b"a".as_slice(), b"b", b"c"] {
+        send(&mut pair, later);
+    }
+    pair.drive();
+    let mut got = Vec::new();
+    while let Some(d) = pair.datagrams(Server).recv() {
+        got.push(d);
+    }
+    assert_eq!(got, [b"a".as_slice(), b"b", b"c", b"keep"]);
+    assert_eq!(pair.stats(Client).lost_packets, 2);
+}
+
+#[test]
 fn datagram_batch_send_recv_many() {
     let _guard = subscribe();
     let mut pair = Pair::default();

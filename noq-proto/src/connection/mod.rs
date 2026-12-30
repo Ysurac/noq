@@ -348,6 +348,26 @@ pub struct Connection {
     qlog: QlogSink,
 }
 
+/// Whether a loss is a full queue's: many packets at once, a part of what was in flight that random
+/// loss does not reach, on a path with a queue. A link that fails for a moment has none. With 8
+/// packets instead of 32, 0.5% random loss cost a tenth of a flow's speed. After two probe timeouts
+/// (`ptos`) the link was down, and `rtt` is from before: left to the inner TCP, those losses kept
+/// it silent for seconds.
+fn queue_overflowed(
+    lost: usize,
+    lost_bytes: u64,
+    in_flight: u64,
+    rtt: Duration,
+    min_rtt: Duration,
+    ptos: u32,
+) -> bool {
+    let queue = rtt.saturating_sub(min_rtt);
+    ptos < 2
+        && lost >= 32
+        && lost_bytes >= in_flight / 16
+        && queue >= Duration::from_millis(5).max(min_rtt / 4)
+}
+
 impl Connection {
     pub(crate) fn new(
         endpoint_config: Arc<EndpointConfig>,
@@ -836,11 +856,36 @@ impl Connection {
         // This will reset it to the next time-based loss time, if applicable.
         self.set_loss_detection_timer(now, path_id);
 
+        self.resend_abandoned(path_id);
+
         // Emit event to the application.
         self.events.push_back(Event::Path(PathEvent::Abandoned {
             id: path_id,
             reason,
         }));
+    }
+
+    /// Queues the stream data and the kept datagrams an abandoned path had in flight or still held,
+    /// for the other paths
+    ///
+    /// Left to the loss timers and to the end of the path's drain period, 3 PTOs, they held up
+    /// what followed them on the other paths. The packets stay, for the ACKs that still come.
+    fn resend_abandoned(&mut self, path_id: PathId) {
+        let mut resend = Vec::new();
+        let space = self.spaces[SpaceId::Data].for_path(path_id);
+        for packet in space.sent_packets.values_mut() {
+            for frame in core::mem::take(&mut packet.stream_frames) {
+                self.streams.retransmit(frame);
+            }
+            resend.extend(core::mem::take(&mut packet.datagrams));
+        }
+        if let Some(keep) = self.datagrams.keep {
+            let unsent = self.datagrams.outgoing.take_path(path_id);
+            resend.extend(unsent.filter(|d| keep(d)));
+        }
+        let max = self.datagrams().max_size().unwrap_or(0);
+        resend.retain(|d| d.len() <= max);
+        self.datagrams.resend(resend, None);
     }
 
     /// Gets the [`PathData`] for a known [`PathId`].
@@ -3718,7 +3763,7 @@ impl Connection {
         self.path_stats.discard(&path_id);
         self.partial_stats += path_stats;
         self.paths.remove(&path_id);
-        self.datagrams.outgoing.drop_path(path_id);
+        drop(self.datagrams.outgoing.take_path(path_id));
         self.spaces[SpaceId::Data].number_spaces.remove(&path_id);
 
         self.events.push_back(
@@ -3764,6 +3809,7 @@ impl Connection {
                 "packets lost",
             );
 
+            let mut resend = Vec::new();
             for &packet in &lost_packets {
                 let Some(info) = self.spaces[pn_space].for_path(path_id).take(packet) else {
                     continue;
@@ -3784,6 +3830,7 @@ impl Connection {
                 for frame in info.stream_frames {
                     self.streams.retransmit(frame);
                 }
+                resend.extend(info.datagrams);
                 self.spaces[pn_space].pending |= info.retransmits;
                 let path = self.path_data_mut(path_id);
                 path.pending |= info.path_retransmits;
@@ -3809,6 +3856,24 @@ impl Connection {
                         },
                     );
                 }
+            }
+
+            // Sent before the MTU fell, some no longer fit.
+            let max = self.datagrams().max_size().unwrap_or(0);
+            resend.retain(|d| d.len() <= max);
+            let path = self.path_data(path_id);
+            let (srtt, min_rtt) = (path.rtt.get(), path.rtt.min());
+            if !queue_overflowed(
+                lost_packets.len(),
+                size_of_lost_packets,
+                old_bytes_in_flight,
+                srtt,
+                min_rtt,
+                path.pto_count,
+            ) && !resend.is_empty()
+            {
+                let paths = self.resend_paths();
+                self.datagrams.resend(resend, paths);
             }
 
             let path = self.path_data_mut(path_id);
@@ -7513,6 +7578,15 @@ impl Connection {
         self.datagram_scheduler = scheduler;
     }
 
+    /// Datagrams `keep` returns true for, called with the payload, are queued again, ahead of
+    /// the others, each time a packet that carried them is declared lost, but not those a full
+    /// queue dropped: sent again, they fill it again
+    ///
+    /// With two available paths and if [`DatagramScheduler::resend_twice`], on both: the peer may get them twice, but a second loss would take another round trip to repair.
+    pub fn set_datagram_resend(&mut self, keep: Option<fn(&[u8]) -> bool>) {
+        self.datagrams.keep = keep;
+    }
+
     /// Sets the reinjection policy: unacked stream data copied onto another path, which
     /// counts the copies in [`PathStats::reinject_tx_bytes`]
     ///
@@ -7646,6 +7720,31 @@ impl Connection {
     /// Whether the scheduler picks paths: there is one, and more than one path to pick
     fn scheduling(&self) -> bool {
         self.datagram_scheduler.is_some() && self.paths.len() > 1
+    }
+
+    /// The two paths that lost datagrams go on again: available, answering, with room in their
+    /// window if possible, then the lowest RTT
+    fn resend_paths(&self) -> Option<[PathId; 2]> {
+        if !self.datagram_scheduler.as_ref()?.resend_twice() {
+            return None;
+        }
+        let mut paths: Vec<_> = self
+            .paths
+            .iter()
+            .map(|(id, path)| self.path_view(*id, path))
+            .filter(|v| {
+                v.usable
+                    && v.pto_count == 0
+                    && v.status == PathStatus::Available
+                    && v.remote_status != Some(PathStatus::Backup)
+            })
+            .map(|v| (!v.can_send, v.rtt, v.id))
+            .collect();
+        paths.sort_unstable();
+        match paths[..] {
+            [a, b, ..] => Some([a.2, b.2]),
+            _ => None,
+        }
     }
 
     /// What the scheduler knows of `path_id`
@@ -8440,6 +8539,8 @@ struct SentFrames {
     /// The packet number of the largest acknowledged packet for each path
     largest_acked: FxHashMap<PathId, u64>,
     stream_frames: StreamMetaVec,
+    /// Datagrams to queue again if the packet is lost
+    datagrams: frame::DatagramVec,
     /// Whether the packet contains non-retransmittable frames (like datagrams)
     non_retransmits: bool,
     /// If the datagram containing these frames should be padded to the min MTU
@@ -8586,6 +8687,26 @@ mod tests {
             assert_eq!(negotiate_max_idle_timeout(left, right), result);
             assert_eq!(negotiate_max_idle_timeout(right, left), result);
         }
+    }
+
+    #[test]
+    fn overflow_or_random_loss() {
+        let ms = Duration::from_millis;
+        let full = |lost, in_flight: u64, rtt, min| {
+            let (lost_bytes, in_flight) = (lost as u64 * 1400, in_flight * 1400);
+            let after =
+                |ptos| queue_overflowed(lost, lost_bytes, in_flight, ms(rtt), ms(min), ptos);
+            assert!(!after(2), "the link was down");
+            after(1)
+        };
+        assert!(full(150, 600, 45, 25));
+        assert!(
+            !full(150, 600, 26, 25),
+            "no queue: the link failed for a moment"
+        );
+        assert!(!full(5, 40, 45, 25), "a few packets");
+        assert!(!full(40, 2800, 260, 160), "1% on a long path");
+        assert!(!full(150, 600, 190, 160), "little queue for a long path");
     }
 
     #[test]

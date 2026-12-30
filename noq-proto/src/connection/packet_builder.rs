@@ -311,6 +311,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             retransmits: sent.retransmits,
             path_retransmits: sent.path_retransmits,
             stream_frames: sent.stream_frames,
+            datagrams: sent.datagrams,
         };
 
         let none_in_flight = conn.path_data(path_id).in_flight.ack_eliciting == 0;
@@ -439,6 +440,11 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
 
     pub(crate) fn require_padding(&mut self) {
         self.sent_frames.requires_padding = true;
+    }
+
+    /// Records a datagram to queue again if this packet is lost
+    pub(super) fn keep_datagram(&mut self, data: Bytes) {
+        self.sent_frames.datagrams.push(data);
     }
 
     pub(crate) fn retransmits_mut(&mut self) -> &mut Retransmits {
