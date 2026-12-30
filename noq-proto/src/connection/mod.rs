@@ -7685,7 +7685,8 @@ impl Connection {
 
     /// Limits the datagram send buffer to what the usable paths send in
     /// [`TransportConfig::datagram_send_buffer_delay`], at least 64 full-size datagrams (xquic's
-    /// `XQC_DGRAM_UNSENT_MIN_PACKETS`). Also raises the streams' send window
+    /// `XQC_DGRAM_UNSENT_MIN_PACKETS`) and, with several paths, 32 more than the fastest sends in
+    /// that time. Also raises the streams' send window
     /// ([`TransportConfig::window_tuning_max`]).
     fn limit_send_buffers(&mut self) {
         let delay = self.config.datagram_send_buffer_delay;
@@ -7693,19 +7694,25 @@ impl Connection {
             return;
         }
         let (mut bytes_per_s, mut mtu, mut window) = (0u128, 0, 0u64);
+        let (mut available, mut highest) = (0, 0u128);
         for (id, path) in &self.paths {
             let data = &path.data;
             if self.abandoned_paths.contains(id) || !data.validated {
                 continue;
             }
             mtu = mtu.max(usize::from(data.current_mtu()));
-            bytes_per_s += match data.congestion.metrics().bandwidth_estimate {
+            let rate = match data.congestion.metrics().bandwidth_estimate {
                 Some(bits_per_s) => u128::from(bits_per_s / 8),
                 None => {
                     let rtt = data.rtt.get().as_micros().max(1);
                     u128::from(data.congestion.window()) * 1_000_000 / rtt
                 }
             };
+            bytes_per_s += rate;
+            if data.local_status() == PathStatus::Available {
+                available += 1;
+                highest = highest.max(rate);
+            }
             window = window.saturating_add(data.congestion.buffer_window());
         }
         if let Some(max) = self.config.window_tuning_max {
@@ -7716,12 +7723,10 @@ impl Connection {
         let Some(delay) = delay else {
             return;
         };
-        let bytes =
-            usize::try_from(bytes_per_s * delay.as_micros() / 1_000_000).unwrap_or(usize::MAX);
-        let floor = 64 * (mtu.max(1200) + datagrams::DatagramBuffer::OVERHEAD);
+        let bytes = datagram_capacity(delay, bytes_per_s, (available > 1).then_some(highest), mtu);
         self.datagrams
             .outgoing
-            .set_capacity(bytes.max(floor).min(self.config.datagram_send_buffer_size));
+            .set_capacity(bytes.min(self.config.datagram_send_buffer_size));
     }
 
     /// Whether the scheduler picks paths: there is one, and more than one path to pick
@@ -8532,6 +8537,29 @@ impl From<PathEvent> for Event {
     }
 }
 
+/// Bytes of datagrams to hold for paths that send `bytes_per_s` together: `delay` of them, at least
+/// 64 full-size ones. `fastest`: the fastest path's rate, if there are others to send on.
+fn datagram_capacity(
+    delay: Duration,
+    bytes_per_s: u128,
+    fastest: Option<u128>,
+    mtu: usize,
+) -> usize {
+    let bytes =
+        |rate: u128| usize::try_from(rate * delay.as_micros() / 1_000_000).unwrap_or(usize::MAX);
+    let mtu = mtu.max(1200);
+    let datagram = mtu + datagrams::DatagramBuffer::OVERHEAD;
+    // Room for the next path's datagrams behind the fastest one's. A path just opened adds next
+    // to nothing to `bytes_per_s`: a scheduler that moves on once a path holds `delay` of data
+    // never did, the buffer being full, and the new path stayed unused for seconds.
+    let behind_fastest = fastest.map_or(0, |rate| {
+        (bytes(rate) / mtu)
+            .saturating_add(32)
+            .saturating_mul(datagram)
+    });
+    bytes(bytes_per_s).max(64 * datagram).max(behind_fastest)
+}
+
 fn get_max_ack_delay(params: &TransportParameters) -> Duration {
     Duration::from_micros(params.max_ack_delay.0 * 1000)
 }
@@ -8716,6 +8744,18 @@ fn negotiate_max_idle_timeout(x: Option<VarInt>, y: Option<VarInt>) -> Option<Du
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 150 Mbit/s and a path just opened, 5 ms: more than the fast path's 5 ms fits.
+    #[test]
+    fn a_new_path_gets_room_behind_a_fast_one() {
+        let (delay, fast, new) = (Duration::from_millis(5), 150_000_000 / 8, 240_000);
+        let held = 1400 * (fast as usize / 200).div_ceil(1400);
+        let queued = |bytes: usize| bytes / (1400 + datagrams::DatagramBuffer::OVERHEAD) * 1400;
+        let alone = datagram_capacity(delay, fast, None, 1400);
+        let both = datagram_capacity(delay, fast + new, Some(fast), 1400);
+        assert!(queued(alone) <= held, "{alone}");
+        assert!(queued(both) >= held + 30 * 1400, "{both}");
+    }
 
     #[test]
     fn negotiate_max_idle_timeout_commutative() {
