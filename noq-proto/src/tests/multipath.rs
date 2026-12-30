@@ -3090,6 +3090,31 @@ fn abandon_of_a_path_never_seen_is_answered() -> TestResult {
     Ok(())
 }
 
+/// RFC 9000 §9.3.2: when the peer's new address fails validation, the path goes back to the
+/// last validated one.
+#[test]
+fn a_failed_migration_goes_back_to_the_validated_address() {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    pair.drive();
+    let remote = |p: &ConnPair| p.conn(Server).network_path(PathId::ZERO).unwrap().remote;
+    let good = remote(&pair);
+    let bad = pair.routes.as_basic_mut().passive_migration(Client);
+    pair.conn_mut(Client).ping();
+    pair.drive_client();
+    pair.drive_server();
+    pair.client.inbound.clear();
+    assert_eq!(remote(&pair), bad, "the migration started");
+    // Nothing the server sends to the new address arrives.
+    for _ in 0..100 {
+        pair.blackhole_step(false, true);
+        if remote(&pair) == good {
+            break;
+        }
+    }
+    assert_eq!(remote(&pair), good);
+}
+
 /// RFC 10069 §4.3: a status may name a path not in use yet, so one that overtakes the path's
 /// first packet counts once the path exists.
 #[test]
