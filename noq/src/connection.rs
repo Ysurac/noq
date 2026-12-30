@@ -851,6 +851,16 @@ impl Connection {
             .set_datagram_resend(keep);
     }
 
+    /// [`proto::Connection::set_max_concurrent_paths`]
+    pub fn set_max_concurrent_paths(
+        &self,
+        count: std::num::NonZeroU32,
+    ) -> Result<(), proto::MultipathNotNegotiated> {
+        let mut state = self.0.lock_and_wake("set_max_concurrent_paths");
+        let now = state.runtime.now();
+        state.inner.set_max_concurrent_paths(now, count)
+    }
+
     /// Returns path statistics
     pub fn path_stats(&self, path_id: PathId) -> Option<PathStats> {
         self.0.lock_without_waking("path_stats").path_stats(path_id)
