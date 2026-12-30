@@ -6931,7 +6931,10 @@ impl Connection {
                 false => break,
             }
         }
-        if self.datagrams.send_blocked && sent_datagrams {
+        if self.datagrams.send_blocked
+            && sent_datagrams
+            && self.datagrams.outgoing.room_to_unblock()
+        {
             self.events.push_back(Event::DatagramsUnblocked);
             self.datagrams.send_blocked = false;
         }

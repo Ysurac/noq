@@ -473,6 +473,13 @@ impl DatagramBuffer {
             .saturating_add(self.count.saturating_mul(Self::OVERHEAD))
     }
 
+    /// Whether enough room is free to tell a blocked sender: a quarter of the capacity. Woken
+    /// for each datagram sent, a saturated sender refilled the buffer one datagram at a time,
+    /// and paths with pacing credit sent each alone: one datagram per UDP send syscall.
+    pub(super) fn room_to_unblock(&self) -> bool {
+        self.space() >= self.capacity / 4
+    }
+
     /// Whether an unpinned datagram can be sent in a `max_size` packet
     pub(super) fn can_send_1rtt(&self, max_size: usize) -> bool {
         self.queue.front().is_some_and(|x| x.size(true) <= max_size)
