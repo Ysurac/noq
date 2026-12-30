@@ -65,6 +65,10 @@ const FC_PRE_UP_PACING_GAIN: f64 = 1.1;
 const FC_RTT_TOLERANCE: Duration = Duration::from_millis(2);
 /// Fast convergence: the RTT rise that ages the max-bw filter (..._rtt_factor)
 const FC_RTT_FACTOR: f64 = 1.25;
+/// Fast convergence: bandwidth growth over a probe that starts another (xqc_bbr2_fast_convergence_probe_again_factor)
+const FC_PROBE_AGAIN: f64 = 1.2;
+/// Inflight, in BDPs, at which ProbeBW Up ends as queuing (xqc_bbr2_bw_probe_up_gain)
+const PROBE_UP_QUEUE_GAIN: f64 = 1.25;
 
 /// BBR.cwnd_gain.
 const DEFAULT_CWND_GAIN: f64 = 2.0;
@@ -606,6 +610,10 @@ pub struct Bbr3 {
     probe_up_acked_per_inc: u64,
     /// equivalent to BBR.cycle_stamp: timestamp when we start probing down state
     cycle_stamp: Option<Instant>,
+    /// First ACK seen in the current ProbeBW Up, for its queuing exit ([`Self::maybe_go_down`])
+    up_since: Option<Instant>,
+    /// `max_bw` when ProbeBW Up started (xquic's bw_before_probe)
+    bw_before_probe: f64,
     /// equivalent to BBR.is_bw_probe_stopping: the flow has stopped probing bandwidth but is
     /// still receiving ACK feedback from the probe.
     /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-2.14>
@@ -808,6 +816,8 @@ impl Bbr3 {
             bw_probe_up_acked: 0,
             probe_up_acked_per_inc: 0,
             cycle_stamp: None,
+            up_since: None,
+            bw_before_probe: 0.0,
             is_bw_probe_stopping: false,
             check_probe_loss: false,
             prev_probe_too_high: false,
@@ -1174,7 +1184,7 @@ impl Bbr3 {
                     self.start_probe_bw_down(now);
                 }
             }
-            BbrState::ProbeBw(ProbeBwSubstate::Up) if self.maybe_go_down() => {
+            BbrState::ProbeBw(ProbeBwSubstate::Up) if self.maybe_go_down(now) => {
                 // No high loss, yet: a loss in the feedback round can still set this.
                 self.prev_probe_too_high = false;
                 self.start_probe_bw_down(now);
@@ -1316,11 +1326,30 @@ impl Bbr3 {
     }
 
     /// equivalent to BBRIsTimeToGoDown <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.3.9>
-    fn maybe_go_down(&mut self) -> bool {
+    ///
+    /// With rttvar compensation, also BBRv2's queuing exit, as xquic (whose BBRv2+ the
+    /// compensation comes from) and Linux bbr2 have it and draft-07 does not: after one min RTT
+    /// in Up, inflight at 1.25x the BDP means the probe found a queue, not more bandwidth.
+    /// Draft-07 waits for the bandwidth to plateau over three rounds, and with the compensation
+    /// those rounds lengthen with the queue they build: on a deep buffer and a saturated tunnel
+    /// it grew to 7 MB (300 ms) per path. With fast convergence, a probe whose bandwidth grew by
+    /// 1.2x starts again instead (xqc_bbr2 PROBE_UP).
+    fn maybe_go_down(&mut self, now: Instant) -> bool {
         // Precautionary bandwidth probing: deceleration.
         if self.prev_probe_too_high && self.inflight >= self.inflight_longterm {
             self.prev_probe_precautionary = true;
             return true;
+        }
+        let since = *self.up_since.get_or_insert(now);
+        if self.rttvar_compensation && now.saturating_duration_since(since) > self.min_rtt {
+            let target = math::round(PROBE_UP_QUEUE_GAIN * self.bw * self.min_rtt.as_secs_f64());
+            if self.inflight >= self.quantization_budget(target as u64) {
+                if self.fast_convergence && self.max_bw >= FC_PROBE_AGAIN * self.bw_before_probe {
+                    self.start_probe_bw_up();
+                    return false;
+                }
+                return true;
+            }
         }
         if self.is_cwnd_limited && self.cwnd >= self.inflight_longterm {
             self.reset_full_bw();
@@ -1484,6 +1513,8 @@ impl Bbr3 {
             self.full_bw = rate_sample.delivery_rate;
         }
         self.state = BbrState::ProbeBw(ProbeBwSubstate::Up);
+        self.up_since = None;
+        self.bw_before_probe = self.max_bw;
         self.pacing_gain = self.probe_bw_up_pacing_gain;
         self.cwnd_gain = self.probe_bw_up_cwnd_gain;
         self.raise_inflight_long_term_slope();
@@ -2875,6 +2906,35 @@ mod test {
         assert_eq!(
             found,
             [None, None, Some(0), Some(1), None, Some(2), Some(3), None]
+        );
+    }
+
+    /// With rttvar compensation, a backlogged flow on a buffer that never drops (netem's on
+    /// omr-qvpn's bench) does not grow a standing queue: ProbeBW Up ends once inflight passes
+    /// 1.25 BDP. Without that exit the compensation fed on the queue it built (7 MB, 300 ms
+    /// at 200 Mbit/s).
+    #[test]
+    fn rttvar_compensation_does_not_grow_a_standing_queue() {
+        const RTT_NS: u64 = 20_000_000;
+        let mut config = Bbr3Config::default();
+        config.rttvar_compensation(true).fast_convergence(true);
+        // 200 Mbit/s
+        let mut sim = Sim::new(config, 1200, 25_000_000.0, RTT_NS);
+        let go = |_: &mut Bbr3| ControlFlow::Continue(());
+        let until = |end_ns: u64| {
+            move |_: &mut Bbr3, now_ns: u64, _, _| match now_ns >= end_ns {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            }
+        };
+        // Startup and its drain, then 10 s of ProbeBW cycles
+        sim.run(10_000_000, go, until(2_000_000_000));
+        sim.max_queue_ns = 0;
+        sim.run(100_000_000, go, until(12_000_000_000));
+        assert!(
+            sim.max_queue_ns < RTT_NS,
+            "queue reached {} ms",
+            sim.max_queue_ns / 1_000_000
         );
     }
 
