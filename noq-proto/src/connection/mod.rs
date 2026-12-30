@@ -2204,12 +2204,19 @@ impl Connection {
 
         if (can_send.other || can_send.space_specific) && !need_loss_probe && !can_send.close {
             let path = self.path_data(path_id);
-            if path.in_flight.bytes + bytes_to_send > path.congestion.window() {
+            let datagram_next = can_send.space_specific
+                || !self.scheduling() && self.datagrams.outgoing.head().is_some();
+            let window = if datagram_next {
+                self.datagram_window(path)
+            } else {
+                path.congestion.window()
+            };
+            if path.in_flight.bytes + bytes_to_send > window {
                 trace!(
                     ?space_id,
                     %path_id,
                     in_flight=%path.in_flight.bytes,
-                    congestion_window=%path.congestion.window(),
+                    congestion_window=%window,
                     "blocked by congestion control",
                 );
                 return PathBlocked::Congestion;
@@ -7765,7 +7772,7 @@ impl Connection {
                 && data.in_flight.bytes
                     + self.datagrams.outgoing.pinned_bytes(path_id) as u64
                     + u64::from(data.current_mtu())
-                    <= data.congestion.window(),
+                    <= self.datagram_window(data),
             rtt: data.rtt.get(),
             min_rtt: data.rtt.min(),
             rtt_sampled: data.rtt.has_sample(),
@@ -7781,6 +7788,20 @@ impl Connection {
             lost_packets: stats.lost_packets,
             app_limited: data.app_limited,
         }
+    }
+
+    /// The window for a tunnel's datagrams: while stream data fills the congestion window, a few
+    /// packets more, never over half a window.
+    ///
+    /// Datagrams then carry other traffic than the streams, such as the pings beside a tunnel's TCP
+    /// flow. Outside a tunnel those do not wait for that flow's window: at its start, a window of a
+    /// few packets, they waited up to an RTT.
+    fn datagram_window(&self, path: &PathData) -> u64 {
+        let window = path.congestion.window();
+        if self.datagram_scheduler.is_none() || !self.streams.can_send_any_stream_data() {
+            return window;
+        }
+        window + Ord::min(10 * u64::from(path.current_mtu()), window / 2)
     }
 
     /// Hands unpinned datagrams, oldest first, to the paths the scheduler picks while the
@@ -7820,9 +7841,11 @@ impl Connection {
             };
             self.datagrams.outgoing.assign_head(pick);
             // As in `path_view`: in flight plus queued for the path, plus one packet.
-            let mtu = self.paths.get(&pick).map_or(0, |p| p.data.current_mtu());
+            let (mtu, window) = self.paths.get(&pick).map_or((0, 0), |p| {
+                (p.data.current_mtu(), self.datagram_window(&p.data))
+            });
             v.queued = self.datagrams.outgoing.pinned_bytes(pick) as u64;
-            v.can_send = v.in_flight + v.queued + u64::from(mtu) <= v.cwnd;
+            v.can_send = v.in_flight + v.queued + u64::from(mtu) <= window;
         }
         self.path_views = views;
     }

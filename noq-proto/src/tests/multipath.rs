@@ -1515,6 +1515,59 @@ fn datagram_scheduler_picks_path() -> TestResult {
     Ok(())
 }
 
+/// Datagrams do not wait for a congestion window that stream data fills, but only a few go over it.
+#[test]
+fn datagrams_pass_a_window_full_of_stream_data() -> TestResult {
+    let _guard = subscribe();
+    // One path sends datagrams itself, two through the scheduler.
+    for paths in [1, 2] {
+        let mut pair = ConnPair::builder()
+            .with_latency(Duration::from_millis(50))
+            .enable_multipath()
+            .connect();
+        if paths == 2 {
+            let server_addr = pair.routes.public_server_addr();
+            pair.open_path(
+                Client,
+                FourTuple::from_remote(server_addr),
+                PathStatus::Backup,
+            )?;
+        }
+        pair.drive();
+        pair.conn_mut(Client)
+            .set_datagram_scheduler(Some(Box::new(ByFirstByte(false))));
+        let s = pair.streams(Client).open(Dir::Uni).unwrap();
+        pair.send_stream(Client, s).write(&[0; 100_000])?;
+        // Past the pacer; no ACK comes back.
+        let fill = |pair: &mut ConnPair, ms: usize| {
+            for _ in 0..ms {
+                pair.time += Duration::from_millis(1);
+                pair.drive_client();
+            }
+        };
+        while pair.conn(Client).congestion_window() >= 1200 {
+            fill(&mut pair, 1);
+        }
+        let sent = |pair: &mut ConnPair| {
+            let stats = pair.path_stats(Client, PathId::ZERO).unwrap();
+            stats.frame_tx.datagram
+        };
+        let before = sent(&mut pair);
+        pair.datagrams(Client)
+            .send(bytes::Bytes::from_static(b"ping"), false)?;
+        fill(&mut pair, 20);
+        assert_eq!(sent(&mut pair) - before, 1, "{paths} paths");
+        for _ in 0..50 {
+            pair.datagrams(Client)
+                .send(bytes::Bytes::from(vec![0; 1000]), false)?;
+        }
+        fill(&mut pair, 150);
+        let over = sent(&mut pair) - before;
+        assert!((2..=8).contains(&over), "{paths} paths: {over}");
+    }
+    Ok(())
+}
+
 /// A lost datagram goes again on two available paths if the scheduler allows it, else on one.
 #[test]
 fn lost_datagram_is_resent_on_two_paths() -> TestResult {
