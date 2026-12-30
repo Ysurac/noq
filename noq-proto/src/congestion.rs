@@ -13,6 +13,18 @@ pub use bbr3::{Bbr3, Bbr3Config};
 pub use cubic::{Cubic, CubicConfig};
 pub use new_reno::{NewReno, NewRenoConfig};
 
+/// Whether the smoothed RTT shows a queue as long as the path itself, 100 ms at least: slow start
+/// ends then, on the HyStart++ idea (RFC 9406)
+///
+/// Only a loss ended it before: over a deep buffer the window grew to 20 times the path's, and
+/// the buffer to a second of delay, then dropped thousands of packets at once. Twice the minimum,
+/// not HyStart++'s eighth: jitter alone passes that. With 10 ms at least, 2 flows over 300 + 80
+/// Mbit/s got 288-333, their windows often full; with 300, one flow got 250. Not below 256 KB: the queue is then often one
+/// the other direction built, and a download's ACKs, held to a few packets, went out late.
+fn queue_built(window: u64, rtt: &RttEstimator) -> bool {
+    window >= 256 * 1024 && rtt.get() > rtt.min() + Ord::max(rtt.min(), Duration::from_millis(100))
+}
+
 /// The packet number space a packet was sent in
 pub use crate::connection::SpaceKind as Space;
 

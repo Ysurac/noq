@@ -51,7 +51,7 @@ impl Controller for NewReno {
         bytes: u64,
         _packet: PacketId,
         app_limited: bool,
-        _rtt: &RttEstimator,
+        rtt: &RttEstimator,
     ) {
         if app_limited || sent <= self.recovery_start_time {
             return;
@@ -60,6 +60,9 @@ impl Controller for NewReno {
         if self.window < self.ssthresh {
             // Slow start
             self.window += bytes;
+            if super::queue_built(self.window, rtt) {
+                self.ssthresh = self.window;
+            }
 
             if self.window >= self.ssthresh {
                 // Exiting slow start

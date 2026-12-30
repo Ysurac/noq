@@ -126,6 +126,9 @@ impl Controller for Cubic {
         if self.state.window < self.state.ssthresh {
             // Slow start
             self.state.window += bytes;
+            if super::queue_built(self.state.window, rtt) {
+                self.state.ssthresh = self.state.window;
+            }
         } else {
             // Congestion avoidance.
             let ca_start_time;
@@ -444,6 +447,30 @@ mod tests {
         );
 
         assert_eq!(cubic.state.window, window + BASE_DATAGRAM_SIZE);
+    }
+
+    /// A deep buffer drops nothing: slow start ends on the queue's delay instead.
+    #[test]
+    fn slow_start_ends_when_a_queue_builds() {
+        let now = Instant::now();
+        let mut rtt = RttEstimator::new(Duration::from_millis(100));
+        let mut cubic = Cubic::new(Arc::new(CubicConfig::default()), now, 1200);
+        let mut ack = |ms, rtt: &mut RttEstimator| {
+            rtt.update(Duration::ZERO, Duration::from_millis(ms));
+            let window = cubic.window();
+            cubic.on_packet_space_acked(now, now, window, PacketId::data(0), false, rtt);
+            cubic.window() == 2 * window
+        };
+        assert!((0..10).all(|_| ack(20, &mut rtt)));
+        // 15 ms more is jitter. 180 ms more is a queue, once the smoothed RTT shows it.
+        assert!((0..5).all(|_| ack(35, &mut rtt)));
+        assert!(!(0..10).all(|_| ack(200, &mut rtt)));
+        // A small window grows on: the queue may be the other direction's.
+        let mut cubic = Cubic::new(Arc::new(CubicConfig::default()), now, 1200);
+        for _ in 0..20 {
+            cubic.on_packet_space_acked(now, now, 1200, PacketId::data(0), false, &rtt);
+        }
+        assert_eq!(cubic.window(), cubic.initial_window() + 20 * 1200);
     }
 
     /// A controller that wraps Cubic and forwards the deprecated pn-only callbacks still drives
