@@ -3293,7 +3293,7 @@ impl Connection {
         path_data
             .congestion
             .on_end_acks(now, in_flight, app_limited, largest_ackd);
-        self.limit_datagram_send_buffer();
+        self.limit_send_buffers();
 
         // If the peer did not complete the handshake address validation the ACK could be
         // spoofed, e.g. in the Initial space. Setting the pto_count back to 0 removes the
@@ -6905,8 +6905,10 @@ impl Connection {
             && scheduling_info.can_send_data
             && scheduling_info.status_allows_data
         {
+            let rtt = self.paths.values().map(|p| p.data.rtt.get()).max();
+            let tuning = (now, rtt.unwrap_or_default(), self.config.window_tuning_max);
             self.streams
-                .write_control_frames(builder, &mut space.pending, stats);
+                .write_control_frames(builder, &mut space.pending, stats, tuning);
         }
 
         // NEW_CONNECTION_ID
@@ -7602,12 +7604,14 @@ impl Connection {
 
     /// Limits the datagram send buffer to what the usable paths send in
     /// [`TransportConfig::datagram_send_buffer_delay`], at least 64 full-size datagrams (xquic's
-    /// `XQC_DGRAM_UNSENT_MIN_PACKETS`).
-    fn limit_datagram_send_buffer(&mut self) {
-        let Some(delay) = self.config.datagram_send_buffer_delay else {
+    /// `XQC_DGRAM_UNSENT_MIN_PACKETS`). Also raises the streams' send window
+    /// ([`TransportConfig::window_tuning_max`]).
+    fn limit_send_buffers(&mut self) {
+        let delay = self.config.datagram_send_buffer_delay;
+        if delay.is_none() && self.config.window_tuning_max.is_none() {
             return;
-        };
-        let (mut bytes_per_s, mut mtu) = (0u128, 0);
+        }
+        let (mut bytes_per_s, mut mtu, mut window) = (0u128, 0, 0u64);
         for (id, path) in &self.paths {
             let data = &path.data;
             if self.abandoned_paths.contains(id) || !data.validated {
@@ -7621,7 +7625,16 @@ impl Connection {
                     u128::from(data.congestion.window()) * 1_000_000 / rtt
                 }
             };
+            window = window.saturating_add(data.congestion.buffer_window());
         }
+        if let Some(max) = self.config.window_tuning_max {
+            let window = window.saturating_mul(2).min(max);
+            self.streams
+                .set_send_window(window.max(self.config.send_window));
+        }
+        let Some(delay) = delay else {
+            return;
+        };
         let bytes =
             usize::try_from(bytes_per_s * delay.as_micros() / 1_000_000).unwrap_or(usize::MAX);
         let floor = 64 * (mtu.max(1200) + datagrams::DatagramBuffer::OVERHEAD);

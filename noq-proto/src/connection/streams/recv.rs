@@ -8,7 +8,7 @@ use super::state::get_or_insert_recv;
 use super::{ClosedStream, Retransmits, ShouldTransmit, StreamId, StreamsState};
 use crate::connection::assembler::{Assembler, Chunk, IllegalOrderedRead};
 use crate::connection::streams::state::StreamRecv;
-use crate::{TransportError, VarInt, frame, hash_map::Entry};
+use crate::{Duration, Instant, TransportError, VarInt, frame, hash_map::Entry};
 
 #[derive(Debug, Default)]
 pub(super) struct Recv {
@@ -22,6 +22,10 @@ pub(super) struct Recv {
     ///
     /// Credit for data that is read is issued by [`Chunks::finalize`] instead.
     unread_credit: u64,
+    /// Bytes the peer may send beyond those read
+    window: u64,
+    /// When `window` was last judged, and the bytes read by then
+    window_epoch: Option<(Instant, u64)>,
 }
 
 impl Recv {
@@ -33,6 +37,8 @@ impl Recv {
             end: 0,
             stopped: false,
             unread_credit: 0,
+            window: initial_max_data,
+            window_epoch: None,
         })
     }
 
@@ -44,6 +50,26 @@ impl Recv {
         self.end = 0;
         self.stopped = false;
         self.unread_credit = 0;
+        self.window = initial_max_data;
+        self.window_epoch = None;
+    }
+
+    /// Doubles the window, up to `max`, if it was read empty in less than 4 round trips
+    ///
+    /// 4: a lost packet holds the reader for a round trip or more, and the peer needs what it
+    /// may send meanwhile.
+    pub(super) fn tune_window(&mut self, now: Instant, rtt: Duration, max: u64) {
+        let read = self.assembler.bytes_read();
+        let (since, before) = *self.window_epoch.get_or_insert((now, read));
+        let read_since = read - before;
+        if read_since < self.window / 2 {
+            return;
+        }
+        let elapsed = now.saturating_duration_since(since).as_micros();
+        if elapsed * u128::from(self.window) < 4 * rtt.as_micros() * u128::from(read_since) {
+            self.window = (self.window * 2).min(max).max(self.window);
+        }
+        self.window_epoch = Some((now, read));
     }
 
     /// Process a STREAM frame
@@ -116,18 +142,18 @@ impl Recv {
     /// transmission of the value is recommended. If the boolean value is
     /// `false` the new window should only be transmitted if a previous transmission
     /// had failed.
-    pub(super) fn max_stream_data(&mut self, stream_receive_window: u64) -> (u64, ShouldTransmit) {
-        let max_stream_data = self.assembler.bytes_read() + stream_receive_window;
+    pub(super) fn max_stream_data(&mut self) -> (u64, ShouldTransmit) {
+        let max_stream_data = self.assembler.bytes_read() + self.window;
 
         // Only announce a window update if it's significant enough
         // to make it worthwhile sending a MAX_STREAM_DATA frame.
-        // We use here a fraction of the configured stream receive window to make
+        // We use here a fraction of the stream receive window to make
         // the decision, and accommodate for streams using bigger windows requiring
         // less updates. A fixed size would also work - but it would need to be
-        // smaller than `stream_receive_window` in order to make sure the stream
+        // smaller than the window in order to make sure the stream
         // does not get stuck.
         let diff = max_stream_data - self.sent_max_stream_data;
-        let transmit = self.can_send_flow_control() && diff >= (stream_receive_window / 8);
+        let transmit = self.can_send_flow_control() && diff >= (self.window / 8);
         (max_stream_data, ShouldTransmit(transmit))
     }
 
@@ -389,7 +415,7 @@ impl<'a> Chunks<'a> {
 
         // If the stream hasn't finished, we may need to issue stream-level flow control credit
         if let ChunksState::Readable(mut rs) = state {
-            let (_, max_stream_data) = rs.max_stream_data(self.streams.stream_receive_window);
+            let (_, max_stream_data) = rs.max_stream_data();
             should_transmit |= max_stream_data.0;
             if max_stream_data.0 {
                 self.pending.max_stream_data.insert(self.id);
@@ -510,7 +536,7 @@ mod tests {
             "full connection flow control credit is issued by stop"
         );
 
-        let (max_stream_data, transmit) = s.max_stream_data(RECV_WINDOW);
+        let (max_stream_data, transmit) = s.max_stream_data();
         assert!(!transmit.should_transmit());
         assert_eq!(
             max_stream_data, RECV_WINDOW,
@@ -535,7 +561,7 @@ mod tests {
         assert_eq!(new_bytes, RECV_WINDOW - (INITIAL_OFFSET + INITIAL_BYTES));
         assert!(!is_closed);
 
-        let (max_stream_data, transmit) = s.max_stream_data(RECV_WINDOW);
+        let (max_stream_data, transmit) = s.max_stream_data();
         assert!(!transmit.should_transmit());
         assert_eq!(
             max_stream_data, RECV_WINDOW,
@@ -562,11 +588,35 @@ mod tests {
         );
         assert!(!is_closed);
 
-        let (max_stream_data, transmit) = s.max_stream_data(RECV_WINDOW);
+        let (max_stream_data, transmit) = s.max_stream_data();
         assert!(!transmit.should_transmit());
         assert_eq!(
             max_stream_data, RECV_WINDOW,
             "stream flow control credit isn't issued after stop"
         );
+    }
+
+    /// The window doubles, up to the limit, only while the application reads it empty fast.
+    #[test]
+    fn window_follows_the_reader() {
+        const RTT: Duration = Duration::from_millis(100);
+        let mut s = Recv::new(1000);
+        let mut now = Instant::now();
+        let mut read = |s: &mut Recv, bytes: usize, after: Duration| {
+            let data = Bytes::from(alloc::vec![0; bytes]);
+            s.assembler
+                .insert(s.assembler.bytes_read(), data, bytes)
+                .unwrap();
+            while s.assembler.read(usize::MAX, true).is_some() {}
+            now += after;
+            s.tune_window(now, RTT, 3000);
+            s.window
+        };
+        assert_eq!(read(&mut s, 125, RTT), 1000, "the first call only starts");
+        assert_eq!(read(&mut s, 125, RTT), 1000, "too little to judge");
+        assert_eq!(read(&mut s, 1000, 5 * RTT), 1000, "slow");
+        assert_eq!(read(&mut s, 1000, 3 * RTT), 2000, "fast");
+        assert_eq!(read(&mut s, 2000, 3 * RTT), 3000, "limit");
+        assert_eq!(s.max_stream_data().0, s.assembler.bytes_read() + 3000);
     }
 }

@@ -36,6 +36,7 @@ pub struct TransportConfig {
     pub(crate) stream_receive_window: VarInt,
     pub(crate) receive_window: VarInt,
     pub(crate) send_window: u64,
+    pub(crate) window_tuning_max: Option<u64>,
     pub(crate) send_fairness: bool,
 
     pub(crate) packet_threshold: u32,
@@ -157,6 +158,17 @@ impl TransportConfig {
     /// every connection uses the entire window.
     pub fn send_window(&mut self, value: u64) -> &mut Self {
         self.send_window = value;
+        self
+    }
+
+    /// Lets the stream windows grow with the speed and the delay, up to `value` bytes
+    ///
+    /// A stream's receive window starts at [`stream_receive_window`](Self::stream_receive_window)
+    /// and doubles while the application reads it empty in a few round trips, so a stream that
+    /// is read slowly keeps a small one. The send window is at least twice the paths' congestion
+    /// windows. `None`, the default, keeps both as configured.
+    pub fn window_tuning_max(&mut self, value: Option<u64>) -> &mut Self {
+        self.window_tuning_max = value;
         self
     }
 
@@ -622,6 +634,7 @@ impl Default for TransportConfig {
             stream_receive_window: STREAM_RWND.into(),
             receive_window: VarInt::MAX,
             send_window: (8 * STREAM_RWND).into(),
+            window_tuning_max: None,
             send_fairness: true,
 
             packet_threshold: 3,
@@ -679,6 +692,7 @@ impl fmt::Debug for TransportConfig {
             stream_receive_window,
             receive_window,
             send_window,
+            window_tuning_max,
             send_fairness,
             packet_threshold,
             time_threshold,
@@ -720,6 +734,7 @@ impl fmt::Debug for TransportConfig {
             .field("stream_receive_window", stream_receive_window)
             .field("receive_window", receive_window)
             .field("send_window", send_window)
+            .field("window_tuning_max", window_tuning_max)
             .field("send_fairness", send_fairness)
             .field("packet_threshold", packet_threshold)
             .field("time_threshold", time_threshold)

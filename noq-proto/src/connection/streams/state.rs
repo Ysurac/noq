@@ -8,7 +8,8 @@ use super::{
     StreamHalf,
 };
 use crate::{
-    Dir, FxHashMap, MAX_STREAM_COUNT, PathId, Side, StreamId, TransportError, VarInt,
+    Dir, Duration, FxHashMap, Instant, MAX_STREAM_COUNT, PathId, Side, StreamId, TransportError,
+    VarInt,
     connection::{PacketBuilder, paths::PathIdKey, stats::FrameStats},
     frame::{self, FrameStruct},
     hash_map,
@@ -441,6 +442,7 @@ impl StreamsState {
         builder: &mut PacketBuilder<'a, 'b>,
         pending: &mut Retransmits,
         stats: &mut FrameStats,
+        (now, rtt, window_max): (Instant, Duration, Option<u64>),
     ) {
         // RESET_STREAM
         while builder.frame_space_remaining() > frame::ResetStream::SIZE_BOUND {
@@ -511,7 +513,11 @@ impl StreamsState {
                 continue;
             }
 
-            let (max, _) = rs.max_stream_data(self.stream_receive_window);
+            if let Some(window_max) = window_max {
+                // A quarter of the connection's: a stream that stalls leaves the others room.
+                rs.tune_window(now, rtt, window_max.min(self.receive_window / 4));
+            }
+            let (max, _) = rs.max_stream_data();
             rs.record_sent_max_stream_data(max);
             builder.write_frame(frame::MaxStreamData { id, offset: max }, stats);
         }
