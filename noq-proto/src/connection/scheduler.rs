@@ -71,6 +71,8 @@ pub struct PathView {
     pub cwnd: u64,
     /// Bytes in flight
     pub in_flight: u64,
+    /// Bytes of datagrams assigned to the path and not sent yet
+    pub queued: u64,
     /// Consecutive probe timeouts
     pub pto_count: u32,
     /// Congestion controller's bandwidth estimate, in bits per second

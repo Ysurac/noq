@@ -7771,6 +7771,7 @@ impl Connection {
             rtt_sampled: data.rtt.has_sample(),
             cwnd: data.congestion.window(),
             in_flight: data.in_flight.bytes,
+            queued: self.datagrams.outgoing.pinned_bytes(path_id) as u64,
             pto_count: data.pto_count,
             bandwidth_estimate: metrics.bandwidth_estimate,
             startup: metrics.startup,
@@ -7820,9 +7821,8 @@ impl Connection {
             self.datagrams.outgoing.assign_head(pick);
             // As in `path_view`: in flight plus queued for the path, plus one packet.
             let mtu = self.paths.get(&pick).map_or(0, |p| p.data.current_mtu());
-            v.can_send =
-                v.in_flight + self.datagrams.outgoing.pinned_bytes(pick) as u64 + u64::from(mtu)
-                    <= v.cwnd;
+            v.queued = self.datagrams.outgoing.pinned_bytes(pick) as u64;
+            v.can_send = v.in_flight + v.queued + u64::from(mtu) <= v.cwnd;
         }
         self.path_views = views;
     }
