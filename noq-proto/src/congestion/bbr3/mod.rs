@@ -1825,7 +1825,7 @@ impl Bbr3 {
             lost: self.lost.saturating_sub(p.lost),
             is_app_limited: p.is_app_limited,
         };
-        if sample.is_too_high() {
+        if sample.is_too_high() && !self.lost_one_burst(&sample) {
             let sample = InflightSample {
                 tx_in_flight: sample.inflight_at_loss(p.size as u64),
                 ..sample
@@ -1916,7 +1916,19 @@ impl Bbr3 {
     /// equivalent to IsInflightTooHigh for the last ACK's rate sample
     fn is_inflight_too_high(&self) -> bool {
         self.rs
-            .is_some_and(|rs| InflightSample::from(rs).is_too_high())
+            .map(InflightSample::from)
+            .is_some_and(|sample| sample.is_too_high() && !self.lost_one_burst(&sample))
+    }
+
+    /// Whether all of the sample's loss may be one segmentation offload batch, up to 64 KB, that a
+    /// link lost whole: one range of packets, at most a tenth of the flight.
+    ///
+    /// Not in the draft. A batch alone passes `LOSS_THRESH` below some 1-3 MB in flight, so on a
+    /// link with random loss most probes lowered `inflight_longterm` and few raised it: four
+    /// 200 Mbit/s paths with 0.5% loss went from 700 to 300 Mbit/s in a minute of use. A full
+    /// queue drops more than one range in a round.
+    fn lost_one_burst(&self, sample: &InflightSample) -> bool {
+        self.loss_events_in_round <= 1 && sample.lost <= Ord::min(1 << 16, sample.tx_in_flight / 10)
     }
 
     /// equivalent to BBRHandleInflightTooHigh <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.10.2>
@@ -8501,8 +8513,10 @@ mod test {
 
         let first = sim.pn;
         sim.send(20 * MS, 100);
-        // 3 of 100 lost: more than the 2 % threshold.
-        sim.ack_with_losses(40 * MS, first + 3..first + 100, first..first + 3, false);
+        // 3 of 100 lost, in two ranges: more than the 2 % threshold.
+        let (acked, lost) =
+            (first..first + 100).partition::<Vec<_>, _>(|pn| ![0, 1, 3].contains(&(pn - first)));
+        sim.ack_with_losses(40 * MS, acked, lost, false);
         // The probe ended; with nothing left in flight it is already past DOWN.
         assert_ne!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Up));
         assert!(sim.bbr.prev_probe_too_high);
@@ -8512,6 +8526,27 @@ mod test {
             sim.bbr.inflight_longterm
         );
         assert_eq!(sim.bbr.rs.unwrap().lost, 3 * 1200);
+    }
+
+    /// One offload batch lost whole in a probe leaves `inflight_longterm`; two do not.
+    #[test]
+    fn one_lost_batch_does_not_end_a_probe() {
+        for (second, cut) in [(None, false), (Some(80), true)] {
+            let mut sim = probed();
+            sim.bbr.start_probe_bw_up();
+            sim.bbr.check_probe_loss = true;
+            sim.bbr.inflight_longterm = 2000 * 1200;
+            let first = sim.pn;
+            sim.send(20 * MS, 100);
+            let lost = |pn: &u64| {
+                let i = pn - first;
+                (60..65).contains(&i) || second.is_some_and(|s| (s..s + 5).contains(&i))
+            };
+            let (lost, acked) = (first..first + 100).partition::<Vec<_>, _>(lost);
+            sim.ack_with_losses(40 * MS, acked, lost, false);
+            assert_eq!(sim.bbr.prev_probe_too_high, cut);
+            assert_eq!(sim.bbr.inflight_longterm < 2000 * 1200, cut);
+        }
     }
 
     /// Probe feedback that ends on an application-limited round finishes without aging the
