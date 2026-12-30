@@ -470,7 +470,8 @@ fn scheduled_paths_at_their_window_leave_startup() -> TestResult {
     let mut builder = bbr3_pair_builder(LINK_RATE).enable_multipath();
     builder
         .client_transport_cfg
-        .datagram_send_buffer_size(1 << 20);
+        .datagram_send_buffer_size(1 << 20)
+        .datagram_send_buffer_delay(Some(Duration::from_millis(50)));
     builder
         .server_transport_cfg
         .datagram_receive_buffer_size(Some(16 << 20));
@@ -497,6 +498,7 @@ fn scheduled_paths_at_their_window_leave_startup() -> TestResult {
         while pair.datagrams(Server).recv_many(&mut out) > 0 {}
     }
 
+    assert_eq!(pair.datagrams(Client).spare_paths_rtt(), None, "both full");
     for path in [PathId::ZERO, second] {
         let metrics = pair
             .conn(Client)

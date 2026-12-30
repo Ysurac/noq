@@ -3345,7 +3345,7 @@ impl Connection {
         path_data
             .congestion
             .on_end_acks(now, in_flight, app_limited, largest_ackd);
-        self.limit_send_buffers();
+        self.limit_send_buffers(now);
 
         // If the peer did not complete the handshake address validation the ACK could be
         // spoofed, e.g. in the Initial space. Setting the pto_count back to 0 removes the
@@ -3870,15 +3870,16 @@ impl Connection {
             resend.retain(|d| d.len() <= max);
             let path = self.path_data(path_id);
             let (srtt, min_rtt) = (path.rtt.get(), path.rtt.min());
-            if !queue_overflowed(
+            if queue_overflowed(
                 lost_packets.len(),
                 size_of_lost_packets,
                 old_bytes_in_flight,
                 srtt,
                 min_rtt,
                 path.pto_count,
-            ) && !resend.is_empty()
-            {
+            ) {
+                self.datagrams.overflowed = Some(now);
+            } else if !resend.is_empty() {
                 let paths = self.resend_paths();
                 self.datagrams.resend(resend, paths);
             }
@@ -7688,20 +7689,39 @@ impl Connection {
     /// `XQC_DGRAM_UNSENT_MIN_PACKETS`) and, with several paths, 32 more than the fastest sends in
     /// that time. Also raises the streams' send window
     /// ([`TransportConfig::window_tuning_max`]).
-    fn limit_send_buffers(&mut self) {
+    fn limit_send_buffers(&mut self, now: Instant) {
         let delay = self.config.datagram_send_buffer_delay;
         if delay.is_none() && self.config.window_tuning_max.is_none() {
             return;
         }
         let (mut bytes_per_s, mut mtu, mut window) = (0u128, 0, 0u64);
         let (mut available, mut highest) = (0, 0u128);
+        // Bytes in flight, and their paths' RTT over its minimum, weighted by them
+        let (mut in_flight, mut waiting) = (0u128, 0u128);
+        // The available paths' lowest minimum RTT and highest RTT, and whether all have room
+        let (mut fastest, mut slowest, mut spare) = (Duration::MAX, Duration::ZERO, true);
         for (id, path) in &self.paths {
             let data = &path.data;
             if self.abandoned_paths.contains(id) || !data.validated {
                 continue;
             }
             mtu = mtu.max(usize::from(data.current_mtu()));
-            let rate = match data.congestion.metrics().bandwidth_estimate {
+            let queue = data.rtt.get().saturating_sub(data.rtt.min());
+            in_flight += u128::from(data.in_flight.bytes);
+            // Half its minimum RTT more is not much on a long path.
+            let much = queue.saturating_sub(data.rtt.min() / 2);
+            waiting += u128::from(data.in_flight.bytes) * much.as_micros();
+            let metrics = data.congestion.metrics();
+            if data.local_status() == PathStatus::Available {
+                fastest = fastest.min(data.rtt.min());
+                slowest = slowest.max(data.rtt.get());
+                spare &= metrics.bandwidth_estimate.is_some()
+                    && metrics.link_rate.is_none_or(|bytes_per_s| {
+                        let bdp = u128::from(bytes_per_s) * data.rtt.min().as_micros() / 1_000_000;
+                        u128::from(data.in_flight.bytes) < bdp * 4 / 5
+                    });
+            }
+            let rate = match metrics.bandwidth_estimate {
                 Some(bits_per_s) => u128::from(bits_per_s / 8),
                 None => {
                     let rtt = data.rtt.get().as_micros().max(1);
@@ -7723,6 +7743,15 @@ impl Connection {
         let Some(delay) = delay else {
             return;
         };
+        let mut waiting = Duration::from_micros(waiting.checked_div(in_flight).unwrap_or(0) as u64);
+        // For a round trip after an overflow: the peer learns that nothing comes again.
+        if (self.datagrams.overflowed).is_some_and(|t| now.saturating_duration_since(t) < slowest) {
+            waiting = Duration::MAX;
+        }
+        self.datagrams.paths_delay = (fastest, waiting);
+        self.datagrams.spare_paths_rtt =
+            (spare && !slowest.is_zero()).then_some((fastest, slowest));
+        self.datagrams.paths_window = usize::try_from(window).unwrap_or(usize::MAX);
         let bytes = datagram_capacity(delay, bytes_per_s, (available > 1).then_some(highest), mtu);
         self.datagrams
             .outgoing

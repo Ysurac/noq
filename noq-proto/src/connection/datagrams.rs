@@ -9,7 +9,7 @@ use tracing::trace;
 
 use super::Connection;
 use crate::{
-    FrameStats, PathId, TransportConfig, TransportError, VarInt,
+    Duration, FrameStats, Instant, PathId, TransportConfig, TransportError, VarInt,
     connection::PacketBuilder,
     frame::{Datagram, FrameStruct},
 };
@@ -207,10 +207,35 @@ impl Datagrams<'_> {
         self.conn.datagrams.outgoing.space()
     }
 
+    /// The available paths' lowest minimum RTT ([`Duration::MAX`] without a path), and how long
+    /// packets wait in the network: the paths' smoothed RTT over 1.5 times its minimum, on average
+    /// over what is in flight; [`Duration::MAX`] for a round trip after a queue overflowed, as what
+    /// it dropped is not sent again. Kept with
+    /// [`TransportConfig::datagram_send_buffer_delay`](crate::TransportConfig::datagram_send_buffer_delay)
+    pub fn paths_delay(&self) -> (Duration, Duration) {
+        self.conn.datagrams.paths_delay
+    }
+
     /// Bytes the outgoing datagram buffer holds at most, see
     /// [`TransportConfig::datagram_send_buffer_size`](crate::TransportConfig::datagram_send_buffer_size)
     pub fn send_buffer_capacity(&self) -> usize {
         self.conn.datagrams.outgoing.capacity
+    }
+
+    /// The usable paths' congestion windows, summed, in bytes. 0 unless
+    /// [`TransportConfig::datagram_send_buffer_delay`](crate::TransportConfig::datagram_send_buffer_delay)
+    /// is set.
+    pub fn paths_window(&self) -> usize {
+        self.conn.datagrams.paths_window
+    }
+
+    /// The available paths' lowest minimum RTT and highest RTT, while all of them have room: less
+    /// than 80% of what the path carries is in flight, or that is not known yet. A rise of the RTT
+    /// is then no queue of ours. `None` too unless
+    /// [`TransportConfig::datagram_send_buffer_delay`](crate::TransportConfig::datagram_send_buffer_delay)
+    /// is set, and with a congestion controller without a bandwidth estimate.
+    pub fn spare_paths_rtt(&self) -> Option<(Duration, Duration)> {
+        self.conn.datagrams.spare_paths_rtt
     }
 }
 
@@ -230,6 +255,14 @@ pub(super) struct DatagramState {
     incoming: Option<DatagramBuffer>,
     pub(super) outgoing: DatagramBuffer,
     pub(super) send_blocked: bool,
+    /// See [`Datagrams::paths_window`]
+    pub(super) paths_window: usize,
+    /// See [`Datagrams::paths_delay`]
+    pub(super) paths_delay: (Duration, Duration),
+    /// When a path's queue last overflowed
+    pub(super) overflowed: Option<Instant>,
+    /// See [`Datagrams::spare_paths_rtt`]
+    pub(super) spare_paths_rtt: Option<(Duration, Duration)>,
     /// See [`Connection::set_datagram_resend`]
     pub(super) keep: Option<fn(&[u8]) -> bool>,
 }
@@ -241,6 +274,10 @@ impl DatagramState {
             outgoing: DatagramBuffer::new(config.datagram_send_buffer_size),
             send_blocked: false,
             keep: None,
+            paths_window: 0,
+            paths_delay: (Duration::MAX, Duration::ZERO),
+            overflowed: None,
+            spare_paths_rtt: None,
         }
     }
 

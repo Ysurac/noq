@@ -3029,6 +3029,7 @@ fn datagram_batch_send_rejects_oversized() {
 
 /// With `datagram_send_buffer_delay`, the send buffer holds what the paths send in that time:
 /// right after the handshake, an initial window over a 20 ms RTT, so its 64-datagram floor.
+/// `paths_window` is the path's whole window.
 #[test]
 fn datagram_send_buffer_follows_path_rate() {
     let _guard = subscribe();
@@ -3038,7 +3039,19 @@ fn datagram_send_buffer_follows_path_rate() {
         let mut builder = ConnPair::builder().with_latency(Duration::from_millis(10));
         builder.client_transport_cfg.datagram_send_buffer_size = SIZE;
         builder.client_transport_cfg.datagram_send_buffer_delay = delay;
+        builder
+            .client_transport_cfg
+            .congestion_controller_factory(Arc::new(Bbr3Config::default()));
         let mut pair = builder.connect();
+        let window = pair.conn(Client).congestion_window() as usize;
+        let expect = if delay.is_some() { window } else { 0 };
+        assert_eq!(pair.datagrams(Client).paths_window(), expect);
+        // Startup, and no burst queued: the link's rate is not known.
+        let spare = pair.datagrams(Client).spare_paths_rtt();
+        assert_eq!(spare.is_some(), delay.is_some());
+        if let Some((fastest, slowest)) = spare {
+            assert!(fastest >= Duration::from_millis(20) && slowest >= fastest);
+        }
         pair.datagrams(Client).send_buffer_space()
     });
     assert!(space[0] > SIZE - 1024, "{space:?}");
