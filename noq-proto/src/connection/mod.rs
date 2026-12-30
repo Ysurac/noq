@@ -49,8 +49,8 @@ use crate::{
     },
     range_set::ArrayRangeSet,
     shared::{
-        ConnectionEvent, ConnectionEventInner, ConnectionId, DatagramConnectionEvent, EcnCodepoint,
-        EndpointEvent, EndpointEventInner,
+        ConnectionEvent, ConnectionEventInner, ConnectionId, DatagramConnectionEvent,
+        EarlyDatagramEvent, EcnCodepoint, EndpointEvent, EndpointEventInner,
     },
     token::{ResetToken, Token, TokenPayload},
     transport_parameters::TransportParameters,
@@ -78,7 +78,9 @@ mod pacing;
 mod packet_builder;
 use packet_builder::{PacketBuilder, PadDatagram};
 
+mod early;
 mod packet_crypto;
+pub(crate) use early::{EarlyKeys, Opened};
 mod packet_map;
 use packet_crypto::CryptoState;
 pub(crate) use packet_crypto::EncryptionLevel;
@@ -2383,51 +2385,40 @@ impl Connection {
                 first_decode,
                 remaining,
             }) => {
-                let span = trace_span!("pkt", %path_id);
-                let _guard = span.enter();
-
-                if self.early_discard_packet(network_path, path_id) {
-                    // A return value of true indicates we should discard this packet.
-                    return;
-                }
-
-                let was_anti_amplification_blocked = self
-                    .path(path_id)
-                    .map(|path| path.anti_amplification_blocked(1))
-                    // We never tried to send on an non-existing (new) path so have not been
-                    // anti-amplification blocked for it previously.
-                    .unwrap_or(false);
-
-                let rx = &mut self.path_stats.get_mut(path_id).udp_rx;
-                rx.datagrams += 1;
-                rx.bytes += first_decode.len() as u64;
-                let data_len = first_decode.len();
-
-                self.handle_decode(now, network_path, path_id, ecn, first_decode);
-                // The current `path` might have changed inside `handle_decode` since the packet
-                // could have triggered a migration. The packet might also belong to an unknown
-                // path and have been rejected. Make sure the data received is accounted for the
-                // most recent path by accessing `path` after `handle_decode`.
-                if let Some(path) = self.path_mut(path_id) {
-                    path.inc_total_recvd(data_len as u64);
-                }
-
-                if let Some(data) = remaining {
-                    self.path_stats.get_mut(path_id).udp_rx.bytes += data.len() as u64;
-                    self.handle_coalesced(now, network_path, path_id, ecn, data);
-                }
-
-                if let Some(path) = self.paths.get_mut(&path_id) {
-                    self.qlog
-                        .emit_recovery_metrics(path_id, &mut path.data, now);
-                }
-
-                if was_anti_amplification_blocked {
-                    // A prior attempt to set the loss detection timer may have failed due to
-                    // anti-amplification, so ensure it's set now. Prevents a handshake deadlock if
-                    // the server's first flight is lost.
-                    self.set_loss_detection_timer(now, path_id);
-                }
+                let len = first_decode.len();
+                self.handle_datagram(now, network_path, path_id, ecn, len, remaining, |this| {
+                    this.handle_decode(now, network_path, path_id, ecn, first_decode)
+                });
+            }
+            EarlyDatagram(EarlyDatagramEvent {
+                now,
+                network_path,
+                path_id,
+                ecn,
+                len,
+                packet,
+                tail,
+            }) => {
+                self.handle_datagram(now, network_path, path_id, ecn, len, None, |this| {
+                    let reset = this.peer_params.stateless_reset_token;
+                    let stateless_reset = tail.is_some_and(|t| reset.as_deref() == Some(&t[..]));
+                    let (packet, opened) = match packet {
+                        Some((packet, opened)) => (Some(packet), opened),
+                        None if stateless_reset => (None, None),
+                        None => return trace!("unable to complete packet decoding"),
+                    };
+                    let qlog = QlogRecvPacket::new(len);
+                    this.handle_packet(
+                        now,
+                        network_path,
+                        path_id,
+                        ecn,
+                        packet,
+                        opened,
+                        stateless_reset,
+                        qlog,
+                    );
+                });
             }
             NewIdentifiers(ids, now, cid_len, cid_lifetime) => {
                 let path_id = ids.first().map(|issued| issued.path_id).unwrap_or_default();
@@ -2870,6 +2861,14 @@ impl Connection {
             return;
         }
         self.crypto_state.update_keys(None, false);
+    }
+
+    /// Keys for the endpoint to decrypt this connection's 1-RTT packets with, shared from now on
+    pub(crate) fn share_early_keys(&mut self) -> Arc<EarlyKeys> {
+        let early = Arc::new(EarlyKeys::default());
+        self.crypto_state.early = Some(early.clone());
+        self.crypto_state.share_keys();
+        early
     }
 
     /// Get a session reference
@@ -4361,6 +4360,7 @@ impl Connection {
         }
 
         self.crypto_state.spaces[space].keys = Some(crypto);
+        self.crypto_state.share_keys();
         debug_assert!(space > self.highest_space);
         self.highest_space = space;
         if space == SpaceKind::Data && self.side.is_client() {
@@ -4436,6 +4436,63 @@ impl Connection {
         }
     }
 
+    /// Handles a received datagram: `decode` processes its first packet.
+    fn handle_datagram(
+        &mut self,
+        now: Instant,
+        network_path: FourTuple,
+        path_id: PathId,
+        ecn: Option<EcnCodepoint>,
+        data_len: usize,
+        remaining: Option<BytesMut>,
+        decode: impl FnOnce(&mut Self),
+    ) {
+        let span = trace_span!("pkt", %path_id);
+        let _guard = span.enter();
+
+        if self.early_discard_packet(network_path, path_id) {
+            // A return value of true indicates we should discard this packet.
+            return;
+        }
+
+        let was_anti_amplification_blocked = self
+            .path(path_id)
+            .map(|path| path.anti_amplification_blocked(1))
+            // We never tried to send on an non-existing (new) path so have not been
+            // anti-amplification blocked for it previously.
+            .unwrap_or(false);
+
+        let rx = &mut self.path_stats.get_mut(path_id).udp_rx;
+        rx.datagrams += 1;
+        rx.bytes += data_len as u64;
+
+        decode(self);
+        // The current `path` might have changed inside `handle_decode` since the packet
+        // could have triggered a migration. The packet might also belong to an unknown
+        // path and have been rejected. Make sure the data received is accounted for the
+        // most recent path by accessing `path` after `handle_decode`.
+        if let Some(path) = self.path_mut(path_id) {
+            path.inc_total_recvd(data_len as u64);
+        }
+
+        if let Some(data) = remaining {
+            self.path_stats.get_mut(path_id).udp_rx.bytes += data.len() as u64;
+            self.handle_coalesced(now, network_path, path_id, ecn, data);
+        }
+
+        if let Some(path) = self.paths.get_mut(&path_id) {
+            self.qlog
+                .emit_recovery_metrics(path_id, &mut path.data, now);
+        }
+
+        if was_anti_amplification_blocked {
+            // A prior attempt to set the loss detection timer may have failed due to
+            // anti-amplification, so ensure it's set now. Prevents a handshake deadlock if
+            // the server's first flight is lost.
+            self.set_loss_detection_timer(now, path_id);
+        }
+    }
+
     /// Decrypts the packet and processes the payload.
     ///
     /// Processes the entire packet, starting with removing header protection, then handling
@@ -4460,6 +4517,7 @@ impl Connection {
                 path_id,
                 ecn,
                 decoded.packet,
+                None,
                 decoded.stateless_reset,
                 qlog,
             );
@@ -4471,7 +4529,7 @@ impl Connection {
     /// The packet body is still encrypted at this point.
     ///
     /// If the datagram was a stateless reset we may have failed to remove header protection
-    /// and thus `packet` may be `None`.
+    /// and thus `packet` may be `None`. `opened`: the endpoint has decrypted it.
     fn handle_packet(
         &mut self,
         now: Instant,
@@ -4479,6 +4537,7 @@ impl Connection {
         path_id: PathId,
         ecn: Option<EcnCodepoint>,
         packet: Option<Packet>,
+        opened: Option<Opened>,
         stateless_reset: bool,
         mut qlog: QlogRecvPacket,
     ) {
@@ -4516,7 +4575,7 @@ impl Connection {
         let decrypted = match packet {
             None => Err(None),
             Some(mut packet) => self
-                .decrypt_packet(now, path_id, &mut packet)
+                .decrypt_packet(now, path_id, &mut packet, opened)
                 .map(move |number| (packet, number)),
         };
         let result = match decrypted {
@@ -7018,14 +7077,23 @@ impl Connection {
         now: Instant,
         path_id: PathId,
         packet: &mut Packet,
+        opened: Option<Opened>,
     ) -> Result<Option<u64>, Option<TransportError>> {
-        let result = self
-            .crypto_state
-            .decrypt_packet_body(packet, path_id, &self.spaces)?;
+        let opened_early = opened.is_some();
+        let result =
+            self.crypto_state
+                .decrypt_packet_body(packet, path_id, &self.spaces, opened)?;
 
         let Some(result) = result else {
             return Ok(None);
         };
+
+        if !opened_early
+            && packet.header.space() == SpaceKind::Data
+            && let Some(early) = &self.crypto_state.early
+        {
+            early.decrypted(path_id, result.packet_number);
+        }
 
         if result.outgoing_key_update_acked
             && let Some(prev) = self.crypto_state.prev_crypto.as_mut()
@@ -7072,6 +7140,24 @@ impl Connection {
     /// Decodes a packet, returning its decrypted payload, so it can be inspected in tests
     #[cfg(test)]
     pub(crate) fn decode_packet(&self, event: &ConnectionEvent) -> Option<Vec<u8>> {
+        if let ConnectionEventInner::EarlyDatagram(EarlyDatagramEvent {
+            path_id, packet, ..
+        }) = &event.0
+        {
+            let (packet, opened) = packet.as_ref()?;
+            if let Some(opened) = opened {
+                return opened.ok.then(|| packet.payload.to_vec());
+            }
+            let mut packet = Packet {
+                header: packet.header.clone(),
+                header_data: packet.header_data.clone(),
+                payload: packet.payload.clone(),
+            };
+            self.crypto_state
+                .decrypt_packet_body(&mut packet, *path_id, &self.spaces, None)
+                .ok()?;
+            return Some(packet.payload.to_vec());
+        }
         let ConnectionEventInner::Datagram(DatagramConnectionEvent {
             path_id,
             first_decode,
@@ -7092,10 +7178,16 @@ impl Connection {
 
         let mut packet = decrypted_header.packet?;
         self.crypto_state
-            .decrypt_packet_body(&mut packet, *path_id, &self.spaces)
+            .decrypt_packet_body(&mut packet, *path_id, &self.spaces, None)
             .ok()?;
 
         Some(packet.payload.to_vec())
+    }
+
+    /// Packets that failed authentication
+    #[cfg(test)]
+    pub(crate) fn authentication_failures(&self) -> u64 {
+        self.authentication_failures
     }
 
     /// How many 1-RTT packets may still be sent before the keys are updated

@@ -18,7 +18,7 @@ use crate::{
     cid_generator::ConnectionIdGenerator,
     coding::{BufMutExt, Decodable, Encodable, UnexpectedEnd},
     config::{ClientConfig, EndpointConfig, ServerConfig},
-    connection::{Connection, ConnectionError, SideArgs},
+    connection::{Connection, ConnectionError, EarlyKeys, SideArgs},
     crypto::{self, Keys, UnsupportedVersion},
     frame, hash_map,
     packet::{
@@ -144,6 +144,12 @@ impl Endpoint {
         None
     }
 
+    /// The largest packet number this endpoint has decrypted for the connection on `path_id`
+    #[cfg(test)]
+    pub(crate) fn early_largest(&self, ch: ConnectionHandle, path_id: PathId) -> Option<u64> {
+        self.connections[ch].early.largest(path_id)
+    }
+
     /// Process an incoming UDP datagram
     pub fn handle(
         &mut self,
@@ -238,7 +244,7 @@ impl Endpoint {
                 }
                 RouteDatagramTo::Connection(ch, _path_id) => Some(DatagramEvent::ConnectionEvent(
                     ch,
-                    ConnectionEvent(ConnectionEventInner::Datagram(event)),
+                    ConnectionEvent(self.connections[ch].early.open(event)),
                 )),
             }
         } else if event.first_decode.initial_header().is_some() {
@@ -853,7 +859,7 @@ impl Endpoint {
             params,
         );
 
-        let conn = Connection::new(
+        let mut conn = Connection::new(
             self.config.clone(),
             transport_config,
             init_cid,
@@ -882,6 +888,7 @@ impl Endpoint {
         }
 
         let id = self.connections.insert(ConnectionMeta {
+            early: conn.share_early_keys(),
             init_cid,
             local_cids: FxHashMap::from_iter([(PathId::ZERO, path_cids)]),
             network_path,
@@ -1178,6 +1185,8 @@ impl ConnectionIndex {
 
 #[derive(Debug)]
 pub(crate) struct ConnectionMeta {
+    /// Keys to decrypt the connection's 1-RTT packets with as they are received
+    early: Arc<EarlyKeys>,
     init_cid: ConnectionId,
     /// Locally issues CIDs for each path
     local_cids: FxHashMap<PathId, PathLocalCids>,

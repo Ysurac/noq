@@ -8,7 +8,7 @@
 //! Note that usage of any protocol (version) other than TLS 1.3 does not conform to any
 //! published versions of the specification, and will not be supported in QUIC v1.
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{any::Any, str};
 
 use bytes::BytesMut;
@@ -77,7 +77,7 @@ pub trait Session: Send + Sync + 'static {
     fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys>;
 
     /// Compute keys for the next key update
-    fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn PacketKey>>>;
+    fn next_1rtt_keys(&mut self) -> Option<KeyPair<Arc<dyn PacketKey>>>;
 
     /// Verify the integrity of a retry packet
     ///
@@ -109,9 +109,9 @@ pub struct KeyPair<T> {
 /// A complete set of keys for a certain packet space
 pub struct Keys {
     /// Header protection keys
-    pub header: KeyPair<Box<dyn HeaderKey>>,
+    pub header: KeyPair<Arc<dyn HeaderKey>>,
     /// Packet protection keys
-    pub packet: KeyPair<Box<dyn PacketKey>>,
+    pub packet: KeyPair<Arc<dyn PacketKey>>,
 }
 
 impl Keys {

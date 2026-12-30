@@ -170,22 +170,22 @@ impl crypto::Session for TlsSession {
 
         Some(Keys {
             header: KeyPair {
-                local: Box::new(keys.local.header),
-                remote: Box::new(keys.remote.header),
+                local: Arc::new(keys.local.header),
+                remote: Arc::new(keys.remote.header),
             },
             packet: KeyPair {
-                local: Box::new(keys.local.packet),
-                remote: Box::new(keys.remote.packet),
+                local: Arc::new(keys.local.packet),
+                remote: Arc::new(keys.remote.packet),
             },
         })
     }
 
-    fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn crypto::PacketKey>>> {
+    fn next_1rtt_keys(&mut self) -> Option<KeyPair<Arc<dyn crypto::PacketKey>>> {
         let secrets = self.next_secrets.as_mut()?;
         let keys = secrets.next_packet_keys();
         Some(KeyPair {
-            local: Box::new(keys.local),
-            remote: Box::new(keys.remote),
+            local: Arc::new(keys.local),
+            remote: Arc::new(keys.remote),
         })
     }
 
@@ -673,12 +673,12 @@ pub(crate) fn initial_keys(
     let keys = suite.keys(&dst_cid, side.into(), version);
     Keys {
         header: KeyPair {
-            local: Box::new(keys.local.header),
-            remote: Box::new(keys.remote.header),
+            local: Arc::new(keys.local.header),
+            remote: Arc::new(keys.remote.header),
         },
         packet: KeyPair {
-            local: Box::new(keys.local.packet),
-            remote: Box::new(keys.remote.packet),
+            local: Arc::new(keys.local.packet),
+            remote: Arc::new(keys.remote.packet),
         },
     }
 }

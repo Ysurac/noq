@@ -5,7 +5,12 @@ use bytes::{Buf, BufMut, BytesMut};
 
 use crate::FourTuple;
 use crate::PathId;
-use crate::{Duration, Instant, MAX_CID_SIZE, ResetToken, coding::BufExt, packet::PartialDecode};
+use crate::{
+    Duration, Instant, MAX_CID_SIZE, ResetToken,
+    coding::BufExt,
+    connection::Opened,
+    packet::{Packet, PartialDecode},
+};
 
 /// Events sent from an Endpoint to a Connection
 #[derive(Debug)]
@@ -15,6 +20,8 @@ pub struct ConnectionEvent(pub(crate) ConnectionEventInner);
 pub(crate) enum ConnectionEventInner {
     /// A datagram has been received for the Connection
     Datagram(DatagramConnectionEvent),
+    /// A 1-RTT datagram the endpoint has removed protection from
+    EarlyDatagram(EarlyDatagramEvent),
     /// New connection identifiers have been issued for the Connection
     NewIdentifiers(Vec<IssuedCid>, Instant, usize, Option<Duration>),
 }
@@ -28,6 +35,29 @@ pub(crate) struct DatagramConnectionEvent {
     pub(crate) ecn: Option<EcnCodepoint>,
     pub(crate) first_decode: PartialDecode,
     pub(crate) remaining: Option<BytesMut>,
+}
+
+/// Variant of [`ConnectionEventInner`]: a datagram of one 1-RTT packet, its header
+/// protection removed (`None` if that failed) and its payload maybe decrypted.
+pub(crate) struct EarlyDatagramEvent {
+    pub(crate) now: Instant,
+    pub(crate) network_path: FourTuple,
+    pub(crate) path_id: PathId,
+    pub(crate) ecn: Option<EcnCodepoint>,
+    pub(crate) len: usize,
+    pub(crate) packet: Option<(Packet, Option<Opened>)>,
+    /// The datagram's last bytes, to check for a stateless reset
+    pub(crate) tail: Option<[u8; crate::RESET_TOKEN_SIZE]>,
+}
+
+impl fmt::Debug for EarlyDatagramEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EarlyDatagramEvent")
+            .field("path_id", &self.path_id)
+            .field("len", &self.len)
+            .field("opened", &self.packet.as_ref().map(|p| &p.1))
+            .finish()
+    }
 }
 
 /// Events sent from a Connection to an Endpoint

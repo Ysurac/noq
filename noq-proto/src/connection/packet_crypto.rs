@@ -1,7 +1,8 @@
-use alloc::boxed::Box;
+use alloc::{boxed::Box, sync::Arc};
 use core::{
     mem,
     ops::{Index, IndexMut},
+    ptr,
 };
 
 use tracing::{debug, trace};
@@ -19,6 +20,7 @@ use crate::{RESET_TOKEN_SIZE, TransportError};
 use super::PathId;
 use super::paths::PathIdKey;
 use super::spaces::PacketSpace;
+use super::{EarlyKeys, Opened};
 
 /// Perform key updates this many packets before the AEAD confidentiality limit.
 ///
@@ -47,7 +49,7 @@ pub(super) struct DecryptPacketResult {
 pub(super) struct PrevCrypto {
     /// The keys used for the previous key phase, temporarily retained to decrypt packets sent by
     /// the peer prior to its own key update.
-    pub(super) crypto: KeyPair<Box<dyn PacketKey>>,
+    pub(super) crypto: KeyPair<Arc<dyn PacketKey>>,
     /// When the first incoming packet using the newer keys was received, on any path.
     ///
     /// `None` indicates that we have not yet received a packet using newer keys, which implies
@@ -126,13 +128,15 @@ pub(super) struct CryptoState {
     ///
     /// These are generated in advance to prevent timing attacks and/or DoS by third-party
     /// attackers spoofing key updates.
-    pub(super) next_crypto: Option<KeyPair<Box<dyn PacketKey>>>,
+    pub(super) next_crypto: Option<KeyPair<Arc<dyn PacketKey>>>,
     /// 1-RTT keys used prior to a key update.
     pub(super) prev_crypto: Option<PrevCrypto>,
     /// Current key phase, toggled on each 1-RTT key update.
     pub(super) key_phase: bool,
     /// How many packets are in the current key phase. Used only for `Data` space.
     pub(super) key_phase_size: u64,
+    /// Where the endpoint finds the keys to decrypt 1-RTT packets with
+    pub(super) early: Option<Arc<EarlyKeys>>,
 }
 
 impl CryptoState {
@@ -164,6 +168,7 @@ impl CryptoState {
             // response. Inspired by quic-go's similar behavior of performing the first key update
             // at the 100th short-header packet.
             key_phase_size: rng.random_range(10..1000),
+            early: None,
         }
     }
 
@@ -224,6 +229,7 @@ impl CryptoState {
         packet: &mut Packet,
         path_id: PathId,
         spaces: &[PacketSpace; 3],
+        opened: Option<Opened>,
     ) -> Result<Option<DecryptPacketResult>, Option<TransportError>> {
         let conn_key_phase = self.key_phase;
         if !packet.header.is_protected() {
@@ -275,17 +281,32 @@ impl CryptoState {
             &*self.next_crypto.as_ref().unwrap().remote
         };
 
-        crypto
-            .decrypt(
-                path_id,
-                packet_number,
-                &packet.header_data,
-                &mut packet.payload,
-            )
-            .map_err(|_| {
-                trace!("decryption failed with packet number {}", packet_number);
-                None
-            })?;
+        match opened {
+            None => crypto
+                .decrypt(
+                    path_id,
+                    packet_number,
+                    &packet.header_data,
+                    &mut packet.payload,
+                )
+                .map_err(|_| {
+                    trace!("decryption failed with packet number {}", packet_number);
+                    None
+                })?,
+            // Kept only if decrypted with the key and number chosen here: what this would do
+            Some(o)
+                if o.ok
+                    && o.number == packet_number
+                    && ptr::addr_eq(crypto, Arc::as_ptr(&o.key)) => {}
+            Some(o) => {
+                trace!(
+                    number = o.number,
+                    ok = o.ok,
+                    "packet the endpoint opened is not kept"
+                );
+                return Err(None);
+            }
+        }
 
         if !packet.reserved_bits_valid() {
             return Err(Some(TransportError::PROTOCOL_VIOLATION(
@@ -456,6 +477,18 @@ impl CryptoState {
         self.key_phase_size = confidentiality_limit.saturating_sub(KEY_UPDATE_MARGIN);
         self.key_phase = !self.key_phase;
         self.spaces[2].sent_with_keys = 0;
+        self.share_keys();
+    }
+
+    /// Shares the current 1-RTT remote keys with the endpoint, if it decrypts
+    pub(super) fn share_keys(&self) {
+        if let (Some(early), Some(keys)) = (&self.early, &self.spaces[2].keys) {
+            early.set(
+                keys.header.remote.clone(),
+                keys.packet.remote.clone(),
+                self.key_phase,
+            );
+        }
     }
 
     /// Number of packets encrypted with the current set of keys at `level`.

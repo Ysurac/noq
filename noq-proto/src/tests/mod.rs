@@ -1660,6 +1660,77 @@ fn key_update_simple() {
 }
 
 #[test]
+fn endpoint_decrypts_1rtt_packets() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(&[7; 20_000]).unwrap();
+    pair.drive();
+
+    let largest = pair.server.endpoint.early_largest(server_ch, PathId::ZERO);
+    assert!(largest.is_some_and(|n| n > 10), "{largest:?}");
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(true).unwrap();
+    let mut n = 0;
+    while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+        assert!(chunk.bytes.iter().all(|&b| b == 7));
+        n += chunk.bytes.len();
+    }
+    let _ = chunks.finalize();
+    assert_eq!(n, 20_000);
+}
+
+/// The connection decrypts the first packets of a new key phase. The endpoint must count them, or
+/// it expands the next packet numbers wrongly and drops all packets.
+#[test]
+fn endpoint_counts_packets_the_connection_decrypts() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.drive();
+    let before = pair.server.endpoint.early_largest(server_ch, PathId::ZERO);
+
+    pair.client_conn_mut(client_ch).force_key_update();
+    pair.client_send(client_ch, s).write(b"x").unwrap();
+    pair.drive_client();
+    assert_eq!(pair.server.inbound.len(), 1);
+    pair.advance_time();
+    pair.drive_server();
+    let after = pair.server.endpoint.early_largest(server_ch, PathId::ZERO);
+    assert!(after > before, "{before:?} {after:?}");
+}
+
+#[test]
+fn endpoint_drops_corrupted_1rtt_packet() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(&[7; 500]).unwrap();
+    pair.drive_client();
+    let (time, mut inbound) = pair.server.inbound.pop_first().unwrap();
+    // The last byte before the tag: past the header protection sample, so the header holds
+    let last = inbound.packet.len() - 17;
+    inbound.packet[last] ^= 0x55;
+    pair.server.inbound.push(time, inbound);
+    pair.drive();
+
+    assert_eq!(pair.server_conn_mut(server_ch).authentication_failures(), 1);
+    assert!(
+        pair.server
+            .endpoint
+            .early_largest(server_ch, PathId::ZERO)
+            .is_some()
+    );
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(true).unwrap();
+    assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == &[7; 500][..]);
+    let _ = chunks.finalize();
+}
+
+#[test]
 fn key_update_reordered() {
     let _guard = subscribe();
     let mut pair = Pair::default();

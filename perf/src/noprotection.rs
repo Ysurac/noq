@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use bytes::BytesMut;
 
 use noq_proto::{
@@ -21,21 +23,21 @@ impl NoProtectionSession {
 
     /// Wraps the provided keys in `NoProtectionPacketKey` to disable packet encryption / decryption
     fn wrap_packet_keys(
-        keys: crypto::KeyPair<Box<dyn crypto::PacketKey>>,
-    ) -> crypto::KeyPair<Box<dyn crypto::PacketKey>> {
+        keys: crypto::KeyPair<Arc<dyn crypto::PacketKey>>,
+    ) -> crypto::KeyPair<Arc<dyn crypto::PacketKey>> {
         crypto::KeyPair {
-            local: Box::new(NoProtectionPacketKey::new(keys.local)),
-            remote: Box::new(NoProtectionPacketKey::new(keys.remote)),
+            local: Arc::new(NoProtectionPacketKey::new(keys.local)),
+            remote: Arc::new(NoProtectionPacketKey::new(keys.remote)),
         }
     }
 }
 
 struct NoProtectionPacketKey {
-    inner: Box<dyn crypto::PacketKey>,
+    inner: Arc<dyn crypto::PacketKey>,
 }
 
 impl NoProtectionPacketKey {
-    fn new(key: Box<dyn crypto::PacketKey>) -> Self {
+    fn new(key: Arc<dyn crypto::PacketKey>) -> Self {
         Self { inner: key }
     }
 }
@@ -80,7 +82,7 @@ impl crypto::Session for NoProtectionSession {
         let (hkey, pkey) = self.inner.early_crypto()?;
 
         // use wrapper type to disable packet encryption/decryption
-        Some((hkey, Box::new(NoProtectionPacketKey::new(pkey))))
+        Some((hkey, Box::new(NoProtectionPacketKey::new(pkey.into()))))
     }
 
     fn early_data_accepted(&self) -> Option<bool> {
@@ -110,7 +112,7 @@ impl crypto::Session for NoProtectionSession {
         })
     }
 
-    fn next_1rtt_keys(&mut self) -> Option<crypto::KeyPair<Box<dyn crypto::PacketKey>>> {
+    fn next_1rtt_keys(&mut self) -> Option<crypto::KeyPair<Arc<dyn crypto::PacketKey>>> {
         let keys = self.inner.next_1rtt_keys()?;
         Some(Self::wrap_packet_keys(keys))
     }
