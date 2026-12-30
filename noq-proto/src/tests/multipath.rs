@@ -1569,6 +1569,24 @@ fn reinjection_idle_copies_onto_the_other_path() -> TestResult {
     Ok(())
 }
 
+/// Datagrams sent more often than the PTO still get a dead path noticed.
+#[test]
+fn light_traffic_does_not_hide_a_dead_path() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    pair.drive();
+    for _ in 0..100 {
+        pair.time += Duration::from_millis(5);
+        pair.datagrams(Client)
+            .send(bytes::Bytes::from_static(b"ping"), true)?;
+        pair.drive_client();
+        pair.server.inbound.clear();
+    }
+    let ptos = pair.conn(Client).path_pto_count(PathId::ZERO);
+    assert!(ptos >= 3, "{ptos} PTOs");
+    Ok(())
+}
+
 #[test]
 fn reinjection_deadline_waits_for_the_deadline() -> TestResult {
     let _guard = subscribe();

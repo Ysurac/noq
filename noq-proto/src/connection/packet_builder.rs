@@ -313,6 +313,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             stream_frames: sent.stream_frames,
         };
 
+        let none_in_flight = conn.path_data(path_id).in_flight.ack_eliciting == 0;
         conn.paths.get_mut(&path_id).unwrap().data.sent(
             packet_number,
             packet,
@@ -321,9 +322,11 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         conn.reset_keep_alive(path_id, now);
         if size != 0 {
             if ack_eliciting {
-                conn.spaces[space_id]
-                    .for_path(path_id)
-                    .time_of_last_ack_eliciting_packet = Some(now);
+                let pns = conn.spaces[space_id].for_path(path_id);
+                pns.time_of_last_ack_eliciting_packet = Some(now);
+                if none_in_flight || pns.quiet_since.is_none() {
+                    pns.quiet_since = Some(now);
+                }
                 if conn.path_data(path_id).permit_idle_reset {
                     conn.reset_idle_timeout(now, space_id.kind(), path_id);
                 }

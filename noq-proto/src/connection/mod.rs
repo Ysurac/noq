@@ -3221,6 +3221,9 @@ impl Connection {
             }
         }
 
+        if ack_eliciting_acked {
+            self.spaces[space].for_path(path).quiet_since = Some(now);
+        }
         if new_largest_pn.is_some() && ack_eliciting_acked {
             let ack_delay = if space != SpaceId::Data {
                 Duration::from_micros(0)
@@ -3493,6 +3496,7 @@ impl Connection {
         };
         let pns = self.spaces[space].for_path(path_id);
         pns.loss_probes = pns.loss_probes.saturating_add(count);
+        pns.quiet_since = Some(now);
         let path_data = self.path_data_mut(path_id);
         path_data.pto_count = path_data.pto_count.saturating_add(1);
         self.set_loss_detection_timer(now, path_id);
@@ -3914,7 +3918,10 @@ impl Connection {
             };
             // Base the deadline on when the last probe was sent, so the PTO
             // doesn't fire before the response has had time to arrive.
-            let pto = last_ack_eliciting + duration;
+            // Nor on packets sent since the peer went quiet: a ping every 50 ms put the PTO off
+            // for ever, and a dead path went unnoticed under light traffic.
+            let quiet = pns.quiet_since.unwrap_or(last_ack_eliciting);
+            let pto = last_ack_eliciting.min(quiet) + duration;
             if result.is_none_or(|(earliest_pto, _)| pto < earliest_pto) {
                 if path.anti_amplification_blocked(1) {
                     // Nothing would be able to be sent.
@@ -7317,6 +7324,12 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn using_ecn(&self) -> bool {
         self.path_data(PathId::ZERO).sending_ecn
+    }
+
+    /// Consecutive PTOs of a path
+    #[cfg(test)]
+    pub(crate) fn path_pto_count(&self, path_id: PathId) -> u32 {
+        self.path_data(path_id).pto_count
     }
 
     /// The number of received bytes in the current path

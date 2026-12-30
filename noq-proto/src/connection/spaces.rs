@@ -304,6 +304,9 @@ pub(super) struct PacketNumberSpace {
     // Loss Detection
     /// The time the most recently sent retransmittable packet was sent.
     pub(super) time_of_last_ack_eliciting_packet: Option<Instant>,
+    /// Since when ACK-eliciting packets have been in flight with no ACK for any: the later of the
+    /// first one sent, the last ACK and the last PTO.
+    pub(super) quiet_since: Option<Instant>,
     /// Earliest time when we might declare a packet lost.
     ///
     /// The time at which the earliest sent packet in this space will be considered lost
@@ -342,6 +345,7 @@ impl PacketNumberSpace {
             pending_path_responses: PathResponses::default(),
             dedup: Default::default(),
             time_of_last_ack_eliciting_packet: None,
+            quiet_since: None,
             loss_time: None,
             loss_probes: 0,
             pn_filter,
@@ -373,6 +377,7 @@ impl PacketNumberSpace {
             pending_path_responses: PathResponses::default(),
             dedup: Default::default(),
             time_of_last_ack_eliciting_packet: None,
+            quiet_since: None,
             loss_time: None,
             loss_probes: 0,
             pn_filter,
