@@ -330,7 +330,7 @@ impl PathData {
         Self {
             network_path,
             rtt: RttEstimator::new(config.initial_rtt),
-            sending_ecn: true,
+            sending_ecn: congestion.supports_ecn(),
             pacing: Pacer::new(
                 config.initial_rtt,
                 congestion.initial_window(),
@@ -406,7 +406,7 @@ impl PathData {
                 prev.pacing.max_bytes_per_second(),
                 now,
             ),
-            sending_ecn: true,
+            sending_ecn: congestion.supports_ecn(),
             congestion,
             app_limited: false,
             unconfirmed_challenges: Default::default(),

@@ -232,6 +232,13 @@ pub trait Controller: Send + Sync + core::fmt::Debug {
     ) {
     }
 
+    /// Whether packets may be marked ECN-capable
+    ///
+    /// Must be false for a controller that does not respond to congestion (RFC 9484 §10.2).
+    fn supports_ecn(&self) -> bool {
+        true
+    }
+
     /// Number of ack-eliciting bytes that may be in flight
     fn window(&self) -> u64;
 
