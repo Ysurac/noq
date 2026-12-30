@@ -12,7 +12,7 @@ use aes_gcm::{Aes128Gcm, KeyInit, aead::AeadInOut};
 use bytes::BytesMut;
 pub use rustls::Error;
 use rustls::{
-    self, CipherSuite,
+    self, AlertDescription, CipherSuite,
     pki_types::{CertificateDer, ServerName},
     quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Suite, Version},
 };
@@ -48,6 +48,7 @@ pub struct TlsSession {
     next_secrets: Option<Secrets>,
     inner: Connection,
     suite: Suite,
+    initial_only: bool,
 }
 
 impl TlsSession {
@@ -121,6 +122,17 @@ impl crypto::Session for TlsSession {
                 TransportError::PROTOCOL_VIOLATION(format!("TLS error: {e}"))
             }
         })?;
+        if self.initial_only
+            && self.inner.negotiated_cipher_suite().map(|s| s.suite())
+                == Some(CipherSuite::TLS13_AES_128_GCM_SHA256)
+        {
+            return Err(TransportError {
+                code: TransportErrorCode::crypto(AlertDescription::HandshakeFailure.into()),
+                frame: crate::frame::MaybeFrame::None,
+                reason: "no allowed cipher suite in common (AES-128-GCM negotiated)".into(),
+                crypto: None,
+            });
+        }
         if !self.got_handshake_data {
             // Hack around the lack of an explicit signal from rustls to reflect ClientHello being
             // ready on incoming connections, or ALPN negotiation completing on outgoing
@@ -302,6 +314,7 @@ pub struct HandshakeData {
 pub struct QuicClientConfig {
     pub(crate) inner: Arc<rustls::ClientConfig>,
     initial: Suite,
+    initial_only: bool,
 }
 
 impl QuicClientConfig {
@@ -325,6 +338,7 @@ impl QuicClientConfig {
             initial: initial_suite_from_provider(inner.crypto_provider())
                 .expect("no initial cipher suite found"),
             inner: Arc::new(inner),
+            initial_only: false,
         })
     }
 
@@ -340,6 +354,7 @@ impl QuicClientConfig {
             initial: initial_suite_from_provider(inner.crypto_provider())
                 .expect("no initial cipher suite found"),
             inner: Arc::new(inner),
+            initial_only: false,
         }
     }
 
@@ -351,9 +366,20 @@ impl QuicClientConfig {
         initial: Suite,
     ) -> Result<Self, NoInitialCipherSuite> {
         match initial.suite.common.suite {
-            CipherSuite::TLS13_AES_128_GCM_SHA256 => Ok(Self { inner, initial }),
+            CipherSuite::TLS13_AES_128_GCM_SHA256 => Ok(Self {
+                inner,
+                initial,
+                initial_only: false,
+            }),
             _ => Err(NoInitialCipherSuite { specific: true }),
         }
+    }
+
+    /// Fails handshakes that negotiate AES-128-GCM, leaving it for Initial packets only
+    ///
+    /// rustls needs the suite in the provider for Initial packets, so it is always offered.
+    pub fn forbid_initial_suite(&mut self) {
+        self.initial_only = true;
     }
 
     /// Updates the set of ALPN protocols configured in the client config.
@@ -401,6 +427,7 @@ impl crypto::ClientConfig for QuicClientConfig {
                 .unwrap(),
             ),
             suite: self.initial,
+            initial_only: self.initial_only,
         }))
     }
 }
@@ -421,6 +448,7 @@ impl TryFrom<Arc<rustls::ClientConfig>> for QuicClientConfig {
             initial: initial_suite_from_provider(inner.crypto_provider())
                 .ok_or(NoInitialCipherSuite { specific: false })?,
             inner,
+            initial_only: false,
         })
     }
 }
@@ -465,6 +493,7 @@ impl core::error::Error for NoInitialCipherSuite {}
 pub struct QuicServerConfig {
     inner: Arc<rustls::ServerConfig>,
     initial: Suite,
+    initial_only: bool,
 }
 
 impl QuicServerConfig {
@@ -479,6 +508,7 @@ impl QuicServerConfig {
             initial: initial_suite_from_provider(inner.crypto_provider())
                 .expect("no initial cipher suite found"),
             inner: Arc::new(inner),
+            initial_only: false,
         })
     }
 
@@ -490,9 +520,20 @@ impl QuicServerConfig {
         initial: Suite,
     ) -> Result<Self, NoInitialCipherSuite> {
         match initial.suite.common.suite {
-            CipherSuite::TLS13_AES_128_GCM_SHA256 => Ok(Self { inner, initial }),
+            CipherSuite::TLS13_AES_128_GCM_SHA256 => Ok(Self {
+                inner,
+                initial,
+                initial_only: false,
+            }),
             _ => Err(NoInitialCipherSuite { specific: true }),
         }
+    }
+
+    /// Fails handshakes that negotiate AES-128-GCM, leaving it for Initial packets only
+    ///
+    /// rustls needs the suite in the provider for Initial packets, so it is always offered.
+    pub fn forbid_initial_suite(&mut self) {
+        self.initial_only = true;
     }
 
     /// Updates the set of ALPN protocols configured in the server config.
@@ -538,6 +579,7 @@ impl TryFrom<Arc<rustls::ServerConfig>> for QuicServerConfig {
             initial: initial_suite_from_provider(inner.crypto_provider())
                 .ok_or(NoInitialCipherSuite { specific: false })?,
             inner,
+            initial_only: false,
         })
     }
 }
@@ -559,6 +601,7 @@ impl crypto::ServerConfig for QuicServerConfig {
                     .unwrap(),
             ),
             suite: self.initial,
+            initial_only: self.initial_only,
         })
     }
 
