@@ -284,6 +284,8 @@ pub struct Connection {
     /// The paths that cannot send their own ACKs, set at the start of each
     /// [`Self::poll_transmit`] (see [`Self::acks_carried_by`])
     no_own_acks: Vec<PathId>,
+    /// The last path [`Self::poll_transmit`] sent on: the next call starts after it
+    last_tx_path: Option<PathId>,
     /// Path level statistics.
     path_stats: PathStatsMap,
     /// Accumulated stats of all discarded paths.
@@ -466,6 +468,7 @@ impl Connection {
             loss_timer_sent_at: None,
             path_views: Vec::new(),
             no_own_acks: Vec::new(),
+            last_tx_path: None,
             seals: config.send_thread.is_some().then(Seals::default),
             config,
             remote_cids: FxHashMap::from_iter([(PathId::ZERO, CidQueue::new(remote_cid))]),
@@ -1216,7 +1219,11 @@ impl Connection {
         }
         self.no_own_acks = no_own_acks;
 
-        let mut next_path_id = self.paths.first_entry().map(|e| *e.key());
+        // Round robin, from the path after the last that sent: polled from the lowest id,
+        // the first paths took every transmit budget while several had room, and the last
+        // of 24 paths starved.
+        let first = self.path_after(self.last_tx_path);
+        let mut next_path_id = first;
         while let Some(path_id) = next_path_id {
             if !connection_close_pending
                 && let Some(transmit) = self.poll_transmit_off_path(now, buf, path_id)
@@ -1248,6 +1255,7 @@ impl Connection {
                 {
                     self.partial_stats.transmits_tx += 1;
                 }
+                self.last_tx_path = Some(path_id);
                 return Some(transmit);
             }
 
@@ -1258,7 +1266,9 @@ impl Connection {
                 "nothing to send on path but buffer not empty"
             );
 
-            next_path_id = self.paths.keys().find(|i| **i > path_id).copied();
+            next_path_id = self
+                .path_after(Some(path_id))
+                .filter(|&id| Some(id) != first);
         }
 
         // We didn't produce any application data packet
@@ -7696,6 +7706,19 @@ impl Connection {
                     <= v.cwnd;
         }
         self.path_views = views;
+    }
+
+    /// The next path in id order after `id`, wrapping around; the first path for `None`.
+    fn path_after(&self, id: Option<PathId>) -> Option<PathId> {
+        let after = id.and_then(|id| {
+            (self
+                .paths
+                .range((core::ops::Bound::Excluded(id), core::ops::Bound::Unbounded)))
+            .next()
+        });
+        after
+            .or_else(|| self.paths.first_key_value())
+            .map(|(id, _)| *id)
     }
 
     fn can_send_1rtt(&self, path_id: PathId, max_size: usize) -> SendableFrames {
