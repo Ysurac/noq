@@ -23,6 +23,9 @@ pub(super) struct Pacer {
     tokens: u64,
     max_bytes_per_second: Option<u64>,
     prev: Instant,
+    /// A burst is under way: it goes on while credit lasts. Without one, sending waits for a
+    /// send quantum of credit (rate pacing only).
+    bursting: bool,
 }
 
 /// Inputs a window-derived [`Pacer::capacity`] was calculated from.
@@ -57,6 +60,7 @@ impl Pacer {
             tokens: capacity,
             max_bytes_per_second,
             prev: now,
+            bursting: true,
         }
     }
 
@@ -234,9 +238,19 @@ impl Pacer {
         // Capped at the burst budget so that a `bytes_to_send` exceeding the whole bucket is
         // still released eventually, rather than waiting for a level the bucket never reaches.
         let target = Ord::min(bytes_to_send, self.capacity);
-        if self.tokens >= target {
+        // A new burst starts with a send quantum of credit (BBR's unit of sending, ~1 ms at
+        // the pacing rate), then goes on while credit lasts. A path polled more often than one
+        // datagram's pacing time otherwise had one datagram of credit at each poll and sent
+        // each alone: one UDP send syscall per datagram, 2.5x the CPU of xquic's bursts on
+        // saturated paths. After an idle period the bucket is full, so a lone datagram still
+        // leaves at once.
+        let start = Ord::min(Ord::max(target, send_quantum.unwrap_or(0)), self.capacity);
+        if self.tokens >= if self.bursting { target } else { start } {
+            self.bursting = true;
             return None;
         }
+        self.bursting = false;
+        let target = start;
 
         // Wait for the shortfall only. Deriving the delay from `bytes_to_send` would re-arm
         // the same interval on every poll and never retire, stalling the connection.
@@ -851,9 +865,10 @@ mod tests {
         let (resume_after, _) = burst_until_blocked(&mut pacer, rtt, mtu, now, &metrics)
             .expect("pacer must block once the burst budget is spent");
 
-        // The wait pays for the credit still missing, not for the whole datagram: charging
-        // for bytes already covered by tokens on hand would pace below `pacing_rate`.
-        let deficit = u64::from(mtu) - pacer.tokens;
+        // The wait pays for the credit still missing up to a send quantum (two datagrams
+        // here), not for the whole quantum: charging for bytes already covered by tokens on
+        // hand would pace below `pacing_rate`.
+        let deficit = 2 * u64::from(mtu) - pacer.tokens;
         assert_eq!(
             resume_after,
             Duration::from_secs_f64(deficit as f64 / RATE as f64)
@@ -923,6 +938,47 @@ mod tests {
             .expect("pacer must block once the burst budget is spent");
 
         assert_eq!(burst, quantum, "the quantum was not released as one burst");
+    }
+
+    /// A backlogged sender polled far more often than one datagram's pacing time sends in
+    /// bursts of at least the send quantum, at the full rate, not a datagram per poll.
+    #[test]
+    fn frequent_polls_send_whole_quanta() {
+        // 200 Mbit/s; the quantum is 1 ms of it
+        const RATE: u64 = 25_000_000;
+        const QUANTUM: u64 = 25_000;
+
+        let window = 2_000_000;
+        let mtu = 1500;
+        let rtt = Duration::from_millis(20);
+        let start = Instant::now();
+        let metrics = paced_metrics(window, RATE, QUANTUM);
+        let mut pacer = Pacer::new(rtt, window, mtu, None, start);
+        burst_until_blocked(&mut pacer, rtt, mtu, start, &metrics);
+
+        let (mut smallest, mut sent) = (u64::MAX, 0);
+        for i in 1..=10_000u32 {
+            // A poll every 20 us, a little more often than a datagram's 60 us of credit
+            let now = start + Duration::from_micros(20) * i;
+            let mut burst = 0;
+            while pacer
+                .delay(rtt, true, u64::from(mtu), mtu, now, &metrics)
+                .is_none()
+            {
+                pacer.on_transmit(mtu);
+                burst += u64::from(mtu);
+            }
+            if burst > 0 {
+                smallest = smallest.min(burst);
+                sent += burst;
+            }
+        }
+        assert!(
+            smallest + u64::from(mtu) > QUANTUM,
+            "a {smallest}-byte burst"
+        );
+        // 200 ms at the rate, less one quantum still being earned
+        assert!(sent + QUANTUM + u64::from(mtu) >= RATE / 5, "sent {sent}");
     }
 
     #[test]
