@@ -729,18 +729,10 @@ impl Connection {
         Ok(())
     }
 
-    /// Unconditionally abandon a path.
-    ///
-    /// Only to be called once sure this path should be abandoned, all checks
-    /// should have happened before calling this.
-    fn abandon_path(&mut self, now: Instant, path_id: PathId, reason: PathAbandonReason) {
-        trace!(%path_id, ?reason, "abandoning path");
-
+    /// Queues a PATH_ABANDON, and drops the queued frames that are about the path.
+    fn queue_path_abandon(&mut self, path_id: PathId, error_code: TransportErrorCode) {
         let pending_space = &mut self.spaces[SpaceId::Data].pending;
-        // Send PATH_ABANDON
-        pending_space
-            .path_abandon
-            .insert(path_id, reason.error_code());
+        pending_space.path_abandon.insert(path_id, error_code);
 
         // Remove pending NEW CIDs for this path
         pending_space.new_cids.retain(|cid| cid.path_id != path_id);
@@ -756,6 +748,34 @@ impl Connection {
                 }
             }
         }
+    }
+
+    /// Answers a PATH_ABANDON for a path no packet ever opened here (RFC 10069 §3.4).
+    ///
+    /// Its ID is used up all the same, so the peer gets another one. The CIDs we issued for it
+    /// are kept for a while, as for any other path.
+    fn abandon_unseen_path(&mut self, now: Instant, path_id: PathId) {
+        self.queue_path_abandon(path_id, TransportErrorCode::NO_ERROR);
+        self.early_path_status.remove(&path_id);
+        self.abandoned_paths.insert(path_id);
+        self.endpoint_events
+            .push_back(EndpointEventInner::RetireResetToken(path_id));
+        self.timers.set(
+            Timer::PerPath(path_id, PathTimer::PathDrained),
+            now + 3 * self.max_pto_for_space(SpaceKind::Data),
+            self.qlog.with_time(now),
+        );
+        self.set_max_path_id(now, self.local_max_path_id.saturating_add(1u8));
+    }
+
+    /// Unconditionally abandon a path.
+    ///
+    /// Only to be called once sure this path should be abandoned, all checks
+    /// should have happened before calling this.
+    fn abandon_path(&mut self, now: Instant, path_id: PathId, reason: PathAbandonReason) {
+        trace!(%path_id, ?reason, "abandoning path");
+
+        self.queue_path_abandon(path_id, reason.error_code());
 
         // We can't send anything on abandoned paths, so we set
         // tail-loss probes to zero.
@@ -2771,7 +2791,10 @@ impl Connection {
                                     );
                                 }
                             }
-                            self.discard_path(path_id, now);
+                            // A path abandoned before any packet opened it has no more state.
+                            if self.paths.contains_key(&path_id) {
+                                self.discard_path(path_id, now);
+                            }
                         }
                     }
                 }
@@ -5441,6 +5464,9 @@ impl Connection {
                     if let Some(ref path_id) = path_id {
                         span.record("path", tracing::field::display(&path_id));
                     }
+                    if let Some(path_id) = path_id {
+                        self.check_announced_path_id(path_id)?;
+                    }
                     let path_id = path_id.unwrap_or_default();
                     match self.local_cid_state.get_mut(&path_id) {
                         None => debug!(?path_id, "RETIRE_CONNECTION_ID for unknown path"),
@@ -5655,6 +5681,7 @@ impl Connection {
                     error_code,
                 }) => {
                     span.record("path", tracing::field::display(&path_id));
+                    self.check_announced_path_id(path_id)?;
                     match self.close_path_inner(
                         now,
                         path_id,
@@ -5682,6 +5709,12 @@ impl Connection {
                         }
                     };
 
+                    if !self.paths.contains_key(&path_id)
+                        && !self.abandoned_paths.contains(&path_id)
+                    {
+                        self.abandon_unseen_path(now, path_id);
+                    }
+
                     // Start draining the path if it still exists and hasn't started draining yet.
                     if let Some(path) = self.paths.get_mut(&path_id)
                         && !mem::replace(&mut path.data.draining, true)
@@ -5700,6 +5733,7 @@ impl Connection {
                 Frame::PathStatusAvailable(info) => {
                     span.record("path", tracing::field::display(&info.path_id));
                     if self.is_multipath_negotiated() {
+                        self.check_announced_path_id(info.path_id)?;
                         self.on_path_status(
                             info.path_id,
                             PathStatus::Available,
@@ -5714,6 +5748,7 @@ impl Connection {
                 Frame::PathStatusBackup(info) => {
                     span.record("path", tracing::field::display(&info.path_id));
                     if self.is_multipath_negotiated() {
+                        self.check_announced_path_id(info.path_id)?;
                         self.on_path_status(info.path_id, PathStatus::Backup, info.status_seq_no);
                     } else {
                         return Err(TransportError::PROTOCOL_VIOLATION(
@@ -5726,6 +5761,12 @@ impl Connection {
                     if !self.is_multipath_negotiated() {
                         return Err(TransportError::PROTOCOL_VIOLATION(
                             "received MAX_PATH_ID frame when multipath was not negotiated",
+                        ));
+                    }
+                    // RFC 10069 §4.6: never below what the transport parameter announced
+                    if Some(path_id) < self.peer_params.initial_max_path_id {
+                        return Err(TransportError::PROTOCOL_VIOLATION(
+                            "MAX_PATH_ID lower than initial_max_path_id",
                         ));
                     }
                     // frames that do not increase the path id are ignored
@@ -7335,6 +7376,25 @@ impl Connection {
         }
     }
 
+    /// Queues frames that break the path ID limits, for test purposes.
+    #[cfg(test)]
+    pub(crate) fn simulate_path_frames(
+        &mut self,
+        abandon: Option<PathId>,
+        retire: Option<PathId>,
+        max_path_id: Option<PathId>,
+    ) {
+        if let Some(id) = max_path_id {
+            self.local_max_path_id = id;
+        }
+        let pending = &mut self.spaces[SpaceId::Data].pending;
+        pending.max_path_id |= max_path_id.is_some();
+        pending
+            .path_abandon
+            .extend(abandon.map(|id| (id, TransportErrorCode::NO_ERROR)));
+        pending.retire_cids.extend(retire.map(|id| (id, 0)));
+    }
+
     /// Simulates a protocol violation error for test purposes.
     #[cfg(test)]
     pub fn simulate_protocol_violation(&mut self, now: Instant) {
@@ -7674,6 +7734,17 @@ impl Connection {
         for _ in 0..server_config.validation_token.sent {
             new_tokens.push(network_path);
         }
+    }
+
+    /// RFC 10069 §4: a multipath frame for a path ID above the maximum we announced is a
+    /// PROTOCOL_VIOLATION. Without multipath, the frames' own handlers refuse them.
+    fn check_announced_path_id(&self, path_id: PathId) -> Result<(), TransportError> {
+        if self.is_multipath_negotiated() && path_id > self.local_max_path_id {
+            return Err(TransportError::PROTOCOL_VIOLATION(
+                "frame for a path ID exceeding current max",
+            ));
+        }
+        Ok(())
     }
 
     /// Handle new path status information: PATH_STATUS_AVAILABLE, PATH_STATUS_BACKUP

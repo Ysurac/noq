@@ -3030,6 +3030,66 @@ fn paths_pace_startup_from_measured_rtt() -> TestResult {
     Ok(())
 }
 
+/// RFC 10069 §4 and §4.6: frames for path IDs above the announced maximum, and a MAX_PATH_ID
+/// below the initial one, close the connection with PROTOCOL_VIOLATION.
+#[test]
+fn path_id_limits_are_enforced() -> TestResult {
+    let _guard = subscribe();
+    let over = Some(PathId::from(MAX_PATHS));
+    let last = Some(PathId::from(MAX_PATHS - 1));
+    for (abandon, retire, max, violation) in [
+        (over, None, None, true),
+        (None, over, None, true),
+        (None, None, Some(PathId::ZERO), true),
+        // Up to the limits: a path never opened, and the same maximum again.
+        (last, None, None, false),
+        (None, None, last, false),
+    ] {
+        let mut builder = ConnPair::builder().enable_multipath();
+        for t in [
+            &mut builder.server_transport_cfg,
+            &mut builder.client_transport_cfg,
+        ] {
+            t.max_concurrent_multipath_paths(MAX_PATHS);
+        }
+        let mut pair = builder.connect();
+        pair.drive();
+        pair.conn_mut(Client)
+            .simulate_path_frames(abandon, retire, max);
+        pair.drive();
+        let closed = pair.conn(Server).is_closed();
+        assert_eq!(closed, violation, "{abandon:?} {retire:?} {max:?}");
+    }
+    Ok(())
+}
+
+/// RFC 10069 §3.4: a PATH_ABANDON is answered with one, also for a path that no packet ever
+/// opened here, and the peer gets a new path ID for the one it used up.
+#[test]
+fn abandon_of_a_path_never_seen_is_answered() -> TestResult {
+    let _guard = subscribe();
+    let mut builder = ConnPair::builder().enable_multipath();
+    for t in [
+        &mut builder.server_transport_cfg,
+        &mut builder.client_transport_cfg,
+    ] {
+        t.max_concurrent_multipath_paths(MAX_PATHS);
+    }
+    let mut pair = builder.connect();
+    pair.drive();
+    let before = pair.stats(Server);
+    pair.conn_mut(Client)
+        .simulate_path_frames(Some(PathId::from(1u8)), None, None);
+    pair.drive();
+    let after = pair.stats(Server);
+    assert_eq!(
+        after.frame_tx.path_abandon - before.frame_tx.path_abandon,
+        1
+    );
+    assert_eq!(after.frame_tx.max_path_id - before.frame_tx.max_path_id, 1);
+    Ok(())
+}
+
 /// RFC 10069 §4.3: a status may name a path not in use yet, so one that overtakes the path's
 /// first packet counts once the path exists.
 #[test]
