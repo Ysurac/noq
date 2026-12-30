@@ -1,3 +1,6 @@
+use alloc::{sync::Arc, vec::Vec};
+use core::{fmt, ops::Range};
+
 use bytes::{BufMut, Bytes};
 use rand::RngExt;
 use tracing::{debug, trace, trace_span};
@@ -7,7 +10,10 @@ use crate::{
     ConnectionId, FrameStats, Instant, MIN_INITIAL_SIZE, TransportError,
     coding::Encodable,
     congestion::PacketId,
-    connection::{ConnectionSide, EncryptionLevel, qlog::QlogSentPacket, spaces::Retransmits},
+    connection::{
+        ConnectionSide, EncryptionLevel, SpaceKind, qlog::QlogSentPacket, spaces::Retransmits,
+    },
+    crypto::{HeaderKey, PacketKey},
     frame::EncodableFrame,
     packet::{FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode, SpaceId},
 };
@@ -370,13 +376,37 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
 
         self.buf.put_bytes(0, packet_crypto.tag_len());
         let encode_start = self.partial_encode.start;
-        let packet_buf = &mut self.buf.as_mut_slice()[encode_start..];
-        // for packet protection, PathId::ZERO and no path are equivalent.
-        self.partial_encode.finish(
-            packet_buf,
-            header_crypto,
-            Some((self.packet_number, self.path, packet_crypto)),
-        );
+        let end = self.buf.len();
+        let pn_len = self.partial_encode.short_pn_len();
+        if let (Some(seals), EncryptionLevel::OneRtt, Some(pn_len)) =
+            (&mut conn.seals, self.level, pn_len)
+        {
+            let keys = conn.crypto_state.spaces[SpaceKind::Data]
+                .keys
+                .as_ref()
+                .expect("1-RTT keys");
+            // Shared keys cross threads: one handle to them per transmit, not per packet.
+            if !(seals.keys.last()).is_some_and(|k| Arc::ptr_eq(&k.1, &keys.packet.local)) {
+                let local = (keys.header.local.clone(), keys.packet.local.clone());
+                seals.keys.push(local);
+            }
+            seals.packets.push(Seal {
+                range: encode_start..end,
+                header_len: self.partial_encode.header_len,
+                pn_len,
+                number: self.packet_number,
+                path: self.path,
+                key: seals.keys.len() - 1,
+            });
+        } else {
+            let packet_buf = &mut self.buf.as_mut_slice()[encode_start..];
+            // for packet protection, PathId::ZERO and no path are equivalent.
+            self.partial_encode.finish(
+                packet_buf,
+                header_crypto,
+                Some((self.packet_number, self.path, packet_crypto)),
+            );
+        }
 
         conn.crypto_state.inc_sent_with_keys(self.level);
 
@@ -451,4 +481,51 @@ impl core::ops::BitOr for PadDatagram {
             (Self::ToMinMtu, _) => Self::ToMinMtu,
         }
     }
+}
+
+/// The 1-RTT packets of a transmit, left unencrypted for a send thread
+/// ([`TransportConfig::send_thread`](crate::TransportConfig::send_thread))
+#[derive(Default)]
+pub struct Seals {
+    packets: Vec<Seal>,
+    keys: Vec<(Arc<dyn HeaderKey>, Arc<dyn PacketKey>)>,
+}
+
+impl Seals {
+    /// Encrypts the packets and protects their headers in `buf`, the transmit's buffer
+    pub fn apply(&self, buf: &mut [u8]) {
+        for s in &self.packets {
+            let packet = &mut buf[s.range.clone()];
+            let (header_key, packet_key) = &self.keys[s.key];
+            packet_key.encrypt(s.path, s.number, packet, s.header_len);
+            header_key.encrypt(s.header_len - s.pn_len, packet);
+        }
+    }
+
+    /// Whether there is nothing to encrypt
+    pub fn is_empty(&self) -> bool {
+        self.packets.is_empty()
+    }
+
+    /// Forgets the packets, and keeps the allocations for the next ones
+    pub fn clear(&mut self) {
+        self.packets.clear();
+        self.keys.clear();
+    }
+}
+
+impl fmt::Debug for Seals {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Seals({})", self.packets.len())
+    }
+}
+
+pub(super) struct Seal {
+    range: Range<usize>,
+    header_len: usize,
+    pn_len: usize,
+    number: u64,
+    path: PathId,
+    /// Index in [`Seals::keys`]
+    key: usize,
 }

@@ -185,6 +185,12 @@ impl Datagrams<'_> {
     pub fn send_buffer_space(&self) -> usize {
         self.conn.datagrams.outgoing.space()
     }
+
+    /// Bytes the outgoing datagram buffer holds at most, see
+    /// [`TransportConfig::datagram_send_buffer_size`](crate::TransportConfig::datagram_send_buffer_size)
+    pub fn send_buffer_capacity(&self) -> usize {
+        self.conn.datagrams.outgoing.capacity
+    }
 }
 
 /// Largest DATAGRAM frame to advertise for a receive buffer of `receive_buffer_size` bytes,

@@ -76,6 +76,7 @@ mod mtud;
 mod pacing;
 
 mod packet_builder;
+pub use packet_builder::Seals;
 use packet_builder::{PacketBuilder, PadDatagram};
 
 mod early;
@@ -172,6 +173,8 @@ use state::StateType;
 pub struct Connection {
     endpoint_config: Arc<EndpointConfig>,
     config: Arc<TransportConfig>,
+    /// 1-RTT packets the last poll_transmit left unsealed, when the config has a send thread
+    seals: Option<Seals>,
     rng: StdRng,
     /// Consolidated cryptographic state
     crypto_state: CryptoState,
@@ -455,6 +458,7 @@ impl Connection {
             idle_reset_at: None,
             loss_timer_sent_at: None,
             path_views: Vec::new(),
+            seals: config.send_thread.is_some().then(Seals::default),
             config,
             remote_cids: FxHashMap::from_iter([(PathId::ZERO, CidQueue::new(remote_cid))]),
             rng,
@@ -1078,6 +1082,23 @@ impl Connection {
         &mut path.data
     }
 
+    /// The config's [send thread](TransportConfig::send_thread) spawner
+    pub fn send_thread(&self) -> Option<&crate::SendSpawner> {
+        self.config.send_thread.as_ref()
+    }
+
+    /// What encrypts the 1-RTT packets the last [`poll_transmit`](Self::poll_transmit) wrote
+    ///
+    /// Empty unless the config has a [send thread](TransportConfig::send_thread), and then
+    /// the transmit must go through [`Seals::apply`] before it is sent.
+    ///
+    /// `spare`: a cleared one, for the next transmit to write in.
+    pub fn take_seals(&mut self, spare: Seals) -> Seals {
+        (self.seals.as_mut())
+            .map(|s| mem::replace(s, spare))
+            .unwrap_or_default()
+    }
+
     /// Returns packets to transmit
     ///
     /// Connections should be polled for transmit after:
@@ -1098,6 +1119,9 @@ impl Connection {
             false => NonZeroUsize::MIN,
             true => max_datagrams,
         };
+        if let Some(seals) = &mut self.seals {
+            seals.clear();
+        }
 
         // Each call to poll_transmit can only send datagrams to one destination, because
         // all datagrams in a GSO batch are for the same destination.  Therefore only

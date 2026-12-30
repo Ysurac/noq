@@ -517,6 +517,14 @@ pub(crate) struct PartialEncode {
 }
 
 impl PartialEncode {
+    /// The packet number's length, when no length field is left to write (a short header)
+    pub(crate) fn short_pn_len(&self) -> Option<usize> {
+        match self.pn {
+            Some((len, false)) => Some(len),
+            _ => None,
+        }
+    }
+
     pub(crate) fn finish(
         self,
         buf: &mut [u8],

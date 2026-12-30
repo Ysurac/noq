@@ -1,6 +1,6 @@
 #[cfg(feature = "qlog")]
 use alloc::borrow::ToOwned;
-use alloc::sync::Arc;
+use alloc::{boxed::Box, sync::Arc};
 use core::{
     fmt,
     net::SocketAddr,
@@ -63,6 +63,8 @@ pub struct TransportConfig {
     pub(crate) congestion_controller_factory: Arc<dyn congestion::ControllerFactory + Send + Sync>,
 
     pub(crate) enable_segmentation_offload: bool,
+
+    pub(crate) send_thread: Option<SendSpawner>,
 
     pub(crate) address_discovery_role: address_discovery::Role,
 
@@ -408,6 +410,17 @@ impl TransportConfig {
         self
     }
 
+    /// Seal and send each connection's packets on threads of their own, started by `spawner`
+    ///
+    /// Defaults to `None`: the connection's task encrypts and sends them. With a spawner,
+    /// [`Connection::poll_transmit`](crate::Connection::poll_transmit) leaves 1-RTT packets
+    /// unencrypted and [`Connection::take_seals`](crate::Connection::take_seals) gives what
+    /// encrypts them, so a busy connection's encryption and sends run beside its task.
+    pub fn send_thread(&mut self, spawner: Option<SendSpawner>) -> &mut Self {
+        self.send_thread = spawner;
+        self
+    }
+
     /// Whether to send observed address reports to peers.
     ///
     /// This will aid peers in inferring their reachable address, which in most NATd networks
@@ -587,6 +600,12 @@ impl TransportConfig {
     }
 }
 
+/// Starts a task on a thread of its own: see [`TransportConfig::send_thread`]
+///
+/// The number is the thread's among its connection's: 0 sends while there is one path, the others
+/// share the paths once there are more, and do best on a CPU each. Called on the connection's thread.
+pub type SendSpawner = Arc<dyn Fn(usize, Box<dyn FnOnce() + Send>) + Send + Sync>;
+
 impl Default for TransportConfig {
     fn default() -> Self {
         const EXPECTED_RTT: u32 = 100; // ms
@@ -631,6 +650,8 @@ impl Default for TransportConfig {
             congestion_controller_factory: Arc::new(congestion::CubicConfig::default()),
 
             enable_segmentation_offload: true,
+
+            send_thread: None,
 
             address_discovery_role: address_discovery::Role::default(),
 
@@ -681,6 +702,7 @@ impl fmt::Debug for TransportConfig {
                 initial_key_phase_size: _,
             congestion_controller_factory: _,
             enable_segmentation_offload,
+            send_thread,
             address_discovery_role,
             max_concurrent_multipath_paths,
             default_path_max_idle_timeout,
@@ -723,6 +745,7 @@ impl fmt::Debug for TransportConfig {
             .field("datagram_send_buffer_delay", datagram_send_buffer_delay)
             // congestion_controller_factory not debug
             .field("enable_segmentation_offload", enable_segmentation_offload)
+            .field("send_thread", &send_thread.is_some())
             .field("address_discovery_role", address_discovery_role)
             .field(
                 "max_concurrent_multipath_paths",

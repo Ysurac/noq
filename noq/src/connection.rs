@@ -28,6 +28,7 @@ use crate::{
     recv_stream::RecvStream,
     runtime::{AsyncTimer, Runtime, UdpSender},
     send_stream::SendStream,
+    send_thread::SendThread,
     udp_transmit,
 };
 use proto::{
@@ -1626,7 +1627,7 @@ pub(crate) struct State {
     /// from both maps.
     pub(crate) final_path_stats: FxHashMap<PathId, PathStats>,
     pub(crate) path_events: tokio::sync::broadcast::Sender<PathEvent>,
-    sender: Pin<Box<dyn UdpSender>>,
+    tx: Tx,
     pub(crate) runtime: Arc<dyn Runtime>,
     send_buffer: Vec<u8>,
     /// We buffer a transmit when the underlying I/O would block
@@ -1636,6 +1637,14 @@ pub(crate) struct State {
     pub(crate) observed_external_addr: watch::Sender<Option<SocketAddr>>,
     pub(crate) nat_traversal_updates: tokio::sync::broadcast::Sender<n0_nat_traversal::Event>,
     on_closed: Vec<oneshot::Sender<Closed>>,
+}
+
+/// Where the connection's transmits go
+enum Tx {
+    /// Sent from the connection's task
+    Inline(Pin<Box<dyn UdpSender>>),
+    /// Sealed and sent on a thread of their own
+    Thread(SendThread),
 }
 
 impl State {
@@ -1650,6 +1659,10 @@ impl State {
         sender: Pin<Box<dyn UdpSender>>,
         runtime: Arc<dyn Runtime>,
     ) -> Self {
+        let tx = match inner.send_thread() {
+            Some(spawn) => Tx::Thread(SendThread::new(spawn, sender)),
+            None => Tx::Inline(sender),
+        };
         Self {
             inner,
             driver: None,
@@ -1667,7 +1680,7 @@ impl State {
             stopped: FxHashMap::default(),
             open_path: FxHashMap::default(),
             error: None,
-            sender,
+            tx,
             runtime,
             send_buffer: Vec::new(),
             buffered_transmit: None,
@@ -1687,11 +1700,17 @@ impl State {
         // A GSO batch must stay within one 64 KiB UDP payload.
         let by_bytes = NonZeroUsize::new(GSO_MAX_BYTES / usize::from(self.inner.current_mtu()))
             .unwrap_or(NonZeroUsize::MIN);
-        let max_datagrams = self
-            .sender
-            .max_transmit_segments()
-            .min(MAX_TRANSMIT_SEGMENTS)
-            .min(by_bytes);
+        let max_datagrams = match &self.tx {
+            Tx::Inline(sender) => sender.max_transmit_segments(),
+            Tx::Thread(thread) => thread.max_transmit_segments(),
+        }
+        .min(MAX_TRANSMIT_SEGMENTS)
+        .min(by_bytes);
+        if let Tx::Thread(thread) = &self.tx
+            && !thread.room(&mut self.inner, cx)?
+        {
+            return Ok(false);
+        }
 
         loop {
             // Retry the last transmit, or get a new one.
@@ -1716,17 +1735,25 @@ impl State {
             };
 
             let len = t.size;
-            match self
-                .sender
-                .as_mut()
-                .poll_send(&udp_transmit(&t, &self.send_buffer[..len]), cx)
-            {
-                Poll::Pending => {
-                    self.buffered_transmit = Some(t);
-                    return Ok(false);
+            match &mut self.tx {
+                Tx::Inline(sender) => {
+                    match sender
+                        .as_mut()
+                        .poll_send(&udp_transmit(&t, &self.send_buffer[..len]), cx)
+                    {
+                        Poll::Pending => {
+                            self.buffered_transmit = Some(t);
+                            return Ok(false);
+                        }
+                        Poll::Ready(Err(e)) => return Err(e),
+                        Poll::Ready(Ok(())) => {}
+                    }
                 }
-                Poll::Ready(Err(e)) => return Err(e),
-                Poll::Ready(Ok(())) => {}
+                Tx::Thread(thread) => {
+                    if !thread.send(t, &mut self.send_buffer, &mut self.inner, cx)? {
+                        return Ok(false);
+                    }
+                }
             }
 
             if transmits >= MAX_TRANSMIT_DATAGRAMS {
@@ -1757,7 +1784,10 @@ impl State {
         loop {
             match self.conn_events.poll_recv(cx) {
                 Poll::Ready(Some(ConnectionEvent::Rebind(sender))) => {
-                    self.sender = sender;
+                    match &mut self.tx {
+                        Tx::Inline(s) => *s = sender,
+                        Tx::Thread(thread) => thread.rebind(sender),
+                    }
                     self.inner.handle_network_change(None, self.runtime.now());
                 }
                 Poll::Ready(Some(ConnectionEvent::LocalAddressChanged(hint))) => {

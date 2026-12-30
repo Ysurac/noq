@@ -58,7 +58,7 @@ pub use crate::connection::{
     ConnectionStats, DatagramScheduler, Datagrams, Event, FinishError, FrameStats,
     MultipathNotNegotiated, NetworkChangeHint, PathAbandonReason, PathError, PathEvent, PathId,
     PathStats, PathStatus, PathView, ReadError, ReadableError, RecvStream, Reinjection,
-    RttEstimator, SendDatagramError, SendStream, SetPathStatusError, ShouldTransmit,
+    RttEstimator, Seals, SendDatagramError, SendStream, SetPathStatusError, ShouldTransmit,
     StreamAffinity, StreamEvent, Streams, UdpStats, WriteError,
 };
 #[cfg(test)]
@@ -70,7 +70,7 @@ pub use rustls;
 mod config;
 pub use config::{
     AckFrequencyConfig, ClientConfig, ConfigError, EndpointConfig, IdleTimeout, MtuDiscoveryConfig,
-    ServerConfig, StdSystemTime, TimeSource, TransportConfig, ValidationTokenConfig,
+    SendSpawner, ServerConfig, StdSystemTime, TimeSource, TransportConfig, ValidationTokenConfig,
 };
 #[cfg(feature = "qlog")]
 pub use config::{QlogConfig, QlogFactory, QlogFileFactory};

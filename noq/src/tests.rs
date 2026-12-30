@@ -929,6 +929,71 @@ async fn two_datagram_readers() {
 }
 
 #[tokio::test]
+async fn send_thread_seals_and_sends_everything() {
+    let _guard = subscribe();
+    let threads = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+    let counted = threads.clone();
+    let mut config = TransportConfig::default();
+    config.send_thread(Some(Arc::new(move |_, task| {
+        counted.0.fetch_add(1, Ordering::SeqCst);
+        let counted = counted.clone();
+        std::thread::spawn(move || {
+            task();
+            counted.1.fetch_add(1, Ordering::SeqCst);
+        });
+    })));
+    let endpoint = endpoint_with_config(config);
+    let (client, server) = tokio::join!(
+        endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { endpoint.accept().await.unwrap().await }
+    );
+    let (client, server) = (client.unwrap(), server.unwrap());
+    // 8 MB: past the thread's queue, so the connection waits for it on the way.
+    let data = gen_data(8 << 20, 7);
+    let send = async {
+        let mut s = server.open_uni().await.unwrap();
+        s.write_all(&data).await.unwrap();
+        s.finish().unwrap();
+        server.send_datagram(Bytes::from_static(b"sealed")).unwrap();
+    };
+    let recv = async {
+        let got = client
+            .accept_uni()
+            .await
+            .unwrap()
+            .read_to_end(usize::MAX)
+            .await
+            .unwrap();
+        (got, client.read_datagram().await.unwrap())
+    };
+    let ((), (got, datagram)) = tokio::join!(send, recv);
+    assert!(got == data, "the stream arrived whole");
+    assert_eq!(&datagram[..], b"sealed");
+    assert_eq!(
+        threads.0.load(Ordering::SeqCst),
+        2,
+        "one thread per connection"
+    );
+
+    client.close(0u32.into(), b"done");
+    drop((client, server));
+    endpoint.wait_idle().await;
+    for _ in 0..100 {
+        if threads.1.load(Ordering::SeqCst) == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        threads.1.load(Ordering::SeqCst),
+        2,
+        "threads end with their connections"
+    );
+}
+
+#[tokio::test]
 async fn multiple_conns_with_zero_length_cids() {
     let _guard = subscribe();
     let mut factory = EndpointFactory::new();

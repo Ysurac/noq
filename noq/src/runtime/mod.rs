@@ -105,6 +105,12 @@ pub trait UdpSender: Send + Sync + Debug + 'static {
     fn max_transmit_segments(&self) -> NonZeroUsize {
         NonZeroUsize::MIN
     }
+
+    /// Another sender for the same socket, for use from another thread. `None`: not supported,
+    /// a connection then sends all its paths from one thread.
+    fn try_clone(&self) -> Option<Pin<Box<dyn UdpSender>>> {
+        None
+    }
 }
 
 pin_project_lite::pin_project! {
@@ -158,10 +164,19 @@ impl<Socket, MakeWritableFutFn, WriteableFut>
 impl<Socket, MakeWritableFutFn, WritableFut> UdpSender
     for UdpSenderHelper<Socket, MakeWritableFutFn, WritableFut>
 where
-    Socket: UdpSenderHelperSocket,
-    MakeWritableFutFn: Fn(&Socket) -> WritableFut + Send + Sync + 'static,
+    Socket: UdpSenderHelperSocket + Clone,
+    MakeWritableFutFn: Fn(&Socket) -> WritableFut + Clone + Send + Sync + 'static,
     WritableFut: Future<Output = io::Result<()>> + Send + Sync + 'static,
 {
+    fn try_clone(&self) -> Option<Pin<Box<dyn UdpSender>>> {
+        Some(Box::pin(Self {
+            socket: self.socket.clone(),
+            last_send_error: None,
+            make_writable_fut_fn: self.make_writable_fut_fn.clone(),
+            writable_fut: None,
+        }))
+    }
+
     fn poll_send(
         self: Pin<&mut Self>,
         transmit: &Transmit<'_>,
@@ -314,7 +329,7 @@ mod tests {
         assert!(sender.last_send_error.is_some());
     }
 
-    #[derive(Debug)]
+    #[derive(Clone, Debug)]
     struct TestSocket;
 
     impl UdpSenderHelperSocket for TestSocket {

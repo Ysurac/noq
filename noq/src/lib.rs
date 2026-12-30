@@ -51,6 +51,7 @@ mod path;
 mod recv_stream;
 mod runtime;
 mod send_stream;
+mod send_thread;
 mod work_limiter;
 
 #[cfg(not(wasm_browser))]
@@ -66,10 +67,10 @@ pub use proto::{
     ConnectionIdGenerator, ConnectionStats, DatagramScheduler, DecryptedInitial, Dir, EcnCodepoint,
     EndpointConfig, FourTuple, FrameStats, FrameType, IdleTimeout, InvalidCid, MtuDiscoveryConfig,
     NetworkChangeHint, NoneTokenLog, NoneTokenStore, PathError, PathEvent, PathId, PathStats,
-    PathStatus, PathView, Reinjection, ServerConfig, SetPathStatusError, Side, StdSystemTime,
-    StreamAffinity, StreamId, TimeSource, TokenLog, TokenMemoryCache, TokenReuseError, TokenStore,
-    Transmit, TransportConfig, TransportErrorCode, UdpStats, ValidationTokenConfig, VarInt,
-    VarIntBoundsExceeded, congestion, crypto,
+    PathStatus, PathView, Reinjection, SendSpawner, ServerConfig, SetPathStatusError, Side,
+    StdSystemTime, StreamAffinity, StreamId, TimeSource, TokenLog, TokenMemoryCache,
+    TokenReuseError, TokenStore, Transmit, TransportConfig, TransportErrorCode, UdpStats,
+    ValidationTokenConfig, VarInt, VarIntBoundsExceeded, congestion, crypto,
 };
 #[cfg(feature = "qlog")]
 pub use proto::{QlogConfig, QlogFactory, QlogFileFactory};
