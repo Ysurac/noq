@@ -77,6 +77,10 @@ impl MtuDiscovery {
     /// been received
     pub(crate) fn on_peer_max_udp_payload_size_received(&mut self, peer_max_udp_payload_size: u16) {
         self.current_mtu = self.current_mtu.min(peer_max_udp_payload_size);
+        // A black hole falls back to `min_mtu`, which must not go over the peer's limit either.
+        let detector = &mut self.black_hole_detector;
+        detector.min_mtu = detector.min_mtu.min(peer_max_udp_payload_size);
+        detector.acked_mtu = detector.acked_mtu.min(peer_max_udp_payload_size);
 
         if let Some(state) = self.state.as_mut() {
             // It is possible for black hole detection to trigger before the connection has been
@@ -719,6 +723,14 @@ mod tests {
             fourth_probe_size,
             first_probe_size - (first_probe_size - 1_200) / 2 - 1
         );
+    }
+
+    #[test]
+    fn peer_max_udp_payload_size_limits_a_fixed_mtu() {
+        let mut mtud = MtuDiscovery::disabled(1416, 1416);
+        mtud.on_peer_max_udp_payload_size_received(1232);
+        assert_eq!(mtud.current_mtu(), 1232);
+        assert_eq!(mtud.black_hole_detector.min_mtu, 1232);
     }
 
     #[test]

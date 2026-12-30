@@ -351,7 +351,14 @@ impl PathData {
                 .as_ref()
                 .filter(|_| allow_mtud)
                 .map_or_else(
-                    || MtuDiscovery::disabled(config.get_initial_mtu(), config.min_mtu),
+                    || {
+                        let mut mtud =
+                            MtuDiscovery::disabled(config.get_initial_mtu(), config.min_mtu);
+                        if let Some(max) = peer_max_udp_payload_size {
+                            mtud.on_peer_max_udp_payload_size_received(max);
+                        }
+                        mtud
+                    },
                     |mtud_config| {
                         MtuDiscovery::new(
                             config.get_initial_mtu(),
