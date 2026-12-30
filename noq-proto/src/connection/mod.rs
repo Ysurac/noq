@@ -7829,6 +7829,18 @@ impl Connection {
             // The scheduler reads the next datagram's first bytes too: the queue is long, so
             // they are cold.
             self.datagrams.outgoing.prefetch(1);
+            // One of `send_first` waits for room on the path the scheduler prefers, at the head of
+            // its queue, rather than take a slower one that has room now.
+            if self.datagrams.outgoing.head_is_first() {
+                let data = head.data.clone();
+                if let Some(pick) = self.pick_first(now, &views, &data) {
+                    self.datagrams.outgoing.assign_head(pick);
+                    continue;
+                }
+            }
+            let Some(head) = self.datagrams.outgoing.head() else {
+                break;
+            };
             let Some(pick) = self
                 .datagram_scheduler
                 .as_mut()
@@ -7848,6 +7860,24 @@ impl Connection {
             v.can_send = v.in_flight + v.queued + u64::from(mtu) <= window;
         }
         self.path_views = views;
+    }
+
+    /// The path the scheduler picks for a datagram if all have room
+    fn pick_first(&mut self, now: Instant, views: &[PathView], data: &[u8]) -> Option<PathId> {
+        let views: Vec<_> = views
+            .iter()
+            .map(|v| PathView {
+                can_send: v.usable,
+                in_flight: 0,
+                queued: 0,
+                ..*v
+            })
+            .collect();
+        let pick = self.datagram_scheduler.as_mut()?.pick(now, &views, data)?;
+        views
+            .iter()
+            .any(|v| v.id == pick && v.usable)
+            .then_some(pick)
     }
 
     /// The next path in id order after `id`, wrapping around; the first path for `None`.

@@ -137,6 +137,21 @@ impl Datagrams<'_> {
         Ok(queued)
     }
 
+    /// Queues datagrams ahead of all others, behind those queued this way before. Not limited by
+    /// the buffer: the caller keeps to [`Self::first_space`]. Too large ones are dropped.
+    pub fn send_first(&mut self, datagrams: impl Iterator<Item = Bytes>) {
+        let max = self.max_size().unwrap_or(0);
+        for data in datagrams.filter(|d| d.len() <= max) {
+            self.conn.datagrams.outgoing.push_first(Datagram { data });
+        }
+    }
+
+    /// Room for [`Self::send_first`]: what the buffer has, and 64 KB when it is full
+    pub fn first_space(&self) -> usize {
+        let b = &self.conn.datagrams.outgoing;
+        (b.capacity.saturating_add(64 * 1024)).saturating_sub(b.memory_used())
+    }
+
     /// Compute the maximum size of datagrams that may be passed to `send_datagram`
     ///
     /// Returns `None` if datagrams are unsupported by the peer or disabled locally.
@@ -316,8 +331,11 @@ impl DatagramState {
 pub(super) struct DatagramBuffer {
     /// Unpinned datagrams, which any path may send
     queue: VecDeque<Datagram>,
-    /// Datagrams pinned to one path, see [`Datagrams::send_on`], and their payload bytes
-    pinned: BTreeMap<PathId, (VecDeque<Datagram>, usize)>,
+    /// How many at the head of `queue` go before all others, see [`Datagrams::send_first`]
+    first: usize,
+    /// Datagrams pinned to one path, see [`Datagrams::send_on`], their payload bytes, and how many
+    /// at the head go before the others
+    pinned: BTreeMap<PathId, (VecDeque<Datagram>, usize, usize)>,
     /// Datagrams in `queue` and `pinned`
     count: usize,
     payload_bytes: usize,
@@ -329,6 +347,7 @@ impl DatagramBuffer {
     fn new(capacity: usize) -> Self {
         Self {
             queue: VecDeque::new(),
+            first: 0,
             pinned: BTreeMap::new(),
             count: 0,
             payload_bytes: 0,
@@ -353,6 +372,13 @@ impl DatagramBuffer {
         }
     }
 
+    fn push_first(&mut self, datagram: Datagram) {
+        self.payload_bytes += datagram.data.len();
+        self.count += 1;
+        self.queue.insert(self.first, datagram);
+        self.first += 1;
+    }
+
     fn push_front_on(&mut self, path: Option<PathId>, datagram: Datagram) {
         self.payload_bytes += datagram.data.len();
         self.count += 1;
@@ -360,9 +386,13 @@ impl DatagramBuffer {
             Some(p) => {
                 let e = self.pinned.entry(p).or_default();
                 e.1 += datagram.data.len();
-                e.0.push_front(datagram)
+                e.0.push_front(datagram);
+                e.2 += usize::from(e.2 > 0);
             }
-            None => self.queue.push_front(datagram),
+            None => {
+                self.queue.push_front(datagram);
+                self.first += usize::from(self.first > 0);
+            }
         }
     }
 
@@ -375,12 +405,16 @@ impl DatagramBuffer {
     /// The oldest unpinned datagram, else the oldest pinned one
     fn pop_front(&mut self) -> Option<Datagram> {
         let datagram = match self.queue.pop_front() {
-            Some(d) => d,
+            Some(d) => {
+                self.first = self.first.saturating_sub(1);
+                d
+            }
             None => {
                 let mut entry = self.pinned.first_entry()?;
                 let e = entry.get_mut();
                 let d = e.0.pop_front()?;
                 e.1 -= d.data.len();
+                e.2 = e.2.saturating_sub(1);
                 if e.0.is_empty() {
                     entry.remove();
                 }
@@ -393,10 +427,11 @@ impl DatagramBuffer {
     /// Next datagram `path_id` may send: its pinned ones, then unpinned ones if allowed.
     /// The bool tells whether the datagram was pinned.
     fn pop_front_for(&mut self, path_id: PathId, unpinned: bool) -> Option<(bool, Datagram)> {
-        if let Some((q, bytes)) = self.pinned.get_mut(&path_id)
+        if let Some((q, bytes, first)) = self.pinned.get_mut(&path_id)
             && let Some(d) = q.pop_front()
         {
             *bytes -= d.data.len();
+            *first = first.saturating_sub(1);
             if q.is_empty() {
                 self.pinned.remove(&path_id);
             }
@@ -406,12 +441,18 @@ impl DatagramBuffer {
             return None;
         }
         let d = self.queue.pop_front()?;
+        self.first = self.first.saturating_sub(1);
         Some((false, self.taken(d)))
     }
 
     /// The head unpinned datagram
     pub(super) fn head(&self) -> Option<&Datagram> {
         self.queue.front()
+    }
+
+    /// Whether the head unpinned datagram is one of [`Datagrams::send_first`]
+    pub(super) fn head_is_first(&self) -> bool {
+        self.first > 0
     }
 
     /// Starts loading the first bytes of the `i`th unpinned datagram into the cache
@@ -430,6 +471,14 @@ impl DatagramBuffer {
     /// its own pace: a path waiting for its pacer does not hold up the datagrams behind.
     pub(super) fn assign_head(&mut self, path_id: PathId) {
         if let Some(d) = self.queue.pop_front() {
+            if self.first > 0 {
+                self.first -= 1;
+                let (q, bytes, first) = self.pinned.entry(path_id).or_default();
+                *bytes += d.data.len();
+                q.insert(*first, d);
+                *first += 1;
+                return;
+            }
             self.payload_bytes -= d.data.len();
             self.count -= 1;
             self.push_back_on(Some(path_id), d);
@@ -443,7 +492,7 @@ impl DatagramBuffer {
 
     /// Takes the datagrams pinned to a path that is gone
     pub(super) fn take_path(&mut self, path_id: PathId) -> impl Iterator<Item = Bytes> + use<> {
-        let (gone, bytes) = self.pinned.remove(&path_id).unwrap_or_default();
+        let (gone, bytes, _) = self.pinned.remove(&path_id).unwrap_or_default();
         self.count -= gone.len();
         self.payload_bytes -= bytes;
         gone.into_iter().map(|d| d.data)
@@ -560,8 +609,15 @@ impl DatagramBuffer {
             }
             result
         };
+        // `send_first` takes none this large, but the path MTU may have shrunk since.
+        let kept = |q: &VecDeque<Datagram>, first| {
+            let fits = |d: &&Datagram| d.data.len() <= max_payload;
+            q.iter().take(first).filter(fits).count()
+        };
+        self.first = kept(&self.queue, self.first);
         self.queue.retain(&mut keep);
-        for (q, bytes) in self.pinned.values_mut() {
+        for (q, bytes, first) in self.pinned.values_mut() {
+            *first = kept(q, *first);
             q.retain(&mut keep);
             *bytes = q.iter().map(|d| d.data.len()).sum();
         }
@@ -661,6 +717,43 @@ mod tests {
         assert!(state.outgoing.drop_oversized(valid.len()));
         assert_eq!(state.outgoing.pop_front().unwrap().data, valid);
         assert!(state.outgoing.is_empty());
+    }
+
+    /// First ones keep their order, ahead of the rest, in the shared queue and on a path.
+    #[test]
+    fn first_datagrams_go_ahead_in_order() {
+        let d = |n| Datagram {
+            data: Bytes::from(alloc::vec![0; n]),
+        };
+        let a = PathId::ZERO;
+        let mut buf = DatagramBuffer::new(1 << 16);
+        buf.push_back(d(100));
+        buf.assign_head(a);
+        buf.push_back(d(101));
+        for n in [1, 2, 50] {
+            buf.push_first(d(n));
+        }
+        buf.assign_head(a);
+        // A resent datagram goes to the head, and the next first one still behind the others.
+        buf.push_front_on(None, d(3));
+        buf.push_first(d(4));
+        assert!(!buf.drop_oversized(200));
+        for _ in 0..4 {
+            buf.assign_head(a);
+        }
+        buf.push_back(d(102));
+        let left: Vec<_> = core::iter::from_fn(|| buf.pop_front_for(a, true))
+            .map(|(_, d)| d.data.len())
+            .collect();
+        assert_eq!(left, [1, 3, 2, 50, 4, 100, 101, 102]);
+        assert!(buf.is_empty() && buf.memory_used() == 0 && buf.first == 0);
+        // One dropped for its size no longer counts.
+        for n in [50, 1] {
+            buf.push_first(d(n));
+        }
+        buf.push_back(d(2));
+        assert!(buf.drop_oversized(10));
+        assert_eq!((buf.first, buf.queue.len()), (1, 2));
     }
 
     #[test]
