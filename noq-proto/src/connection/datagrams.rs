@@ -6,7 +6,7 @@ use tracing::trace;
 
 use super::Connection;
 use crate::{
-    FrameStats, PathId, TransportConfig, TransportError,
+    FrameStats, PathId, TransportConfig, TransportError, VarInt,
     connection::PacketBuilder,
     frame::{Datagram, FrameStruct},
 };
@@ -150,9 +150,12 @@ impl Datagrams<'_> {
         // We use the conservative overhead bound for any packet number, reducing the budget by at
         // most 3 bytes, so that PN size fluctuations don't cause users sending maximum-size
         // datagrams to suffer avoidable packet loss.
-        let max_size = self.conn.current_mtu() as usize
+        // The length field needs no more than the MTU's own varint, not the 8 bytes of
+        // `Datagram::SIZE_BOUND`.
+        let mtu = self.conn.current_mtu();
+        let max_size = usize::from(mtu)
             - self.conn.predict_1rtt_overhead_no_pn()
-            - Datagram::SIZE_BOUND;
+            - (1 + VarInt::from(mtu).size());
         let limit = self
             .conn
             .peer_params
