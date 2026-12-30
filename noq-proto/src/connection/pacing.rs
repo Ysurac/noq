@@ -263,7 +263,10 @@ fn rate_capacity(pacing_rate: u64, mtu: u16) -> u64 {
     // time, limited to at most `MAX_BURST_INTERVAL` worth to avoid inducing excessive latency.
     Ord::min(
         max_capacity,
-        target_capacity.clamp(MIN_BURST_SIZE * mtu, MAX_BURST_SIZE * mtu),
+        target_capacity.clamp(
+            MIN_BURST_SIZE * mtu,
+            Ord::max(MAX_BURST_SIZE * mtu, bytes_in(TIMER_RESOLUTION)),
+        ),
     )
 }
 
@@ -322,8 +325,13 @@ const MAX_BURST_INTERVAL: Duration = Duration::from_millis(10);
 /// [`MAX_BURST_INTERVAL`]
 const MIN_BURST_SIZE: u64 = 10;
 
-/// Creating 256 packets took 1ms in a benchmark, so larger bursts don't make sense.
+/// Maximum number of datagrams to batch together, or [`TIMER_RESOLUTION`] of traffic if that is
+/// more
 const MAX_BURST_SIZE: u64 = 256;
+
+/// How late a timer may fire. A path must be able to keep the credit of that time, or it runs
+/// below its pacing rate (17% below, at 9 Gbit/s). More than that overflows short queues.
+const TIMER_RESOLUTION: Duration = Duration::from_millis(1);
 
 #[cfg(test)]
 mod tests {
@@ -415,6 +423,28 @@ mod tests {
             }
         }
         sent
+    }
+
+    /// Tokio's timers have 1 ms resolution: a fast path must not lose the credit of that time.
+    #[test]
+    fn a_fast_path_keeps_the_credit_of_a_late_timer() {
+        let (mtu, rate) = (1400, 1_200_000_000);
+        let start = Instant::now();
+        let mut pacer = Pacer::new(Duration::from_millis(1), 1 << 20, mtu, None, start);
+        let drain = |p: &mut Pacer, now| {
+            let mut sent = 0;
+            while p
+                .delay_at_rate(rate, Some(64 << 10), mtu.into(), mtu, now)
+                .is_none()
+            {
+                p.on_transmit(mtu);
+                sent += u64::from(mtu);
+            }
+            sent
+        };
+        drain(&mut pacer, start);
+        let sent = drain(&mut pacer, start + Duration::from_millis(1));
+        assert!(sent > 1_190_000, "{sent} bytes of the 1.2 MB earned");
     }
 
     #[test]
