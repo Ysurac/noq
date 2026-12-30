@@ -91,6 +91,9 @@ const PROBE_RTT_DURATION_MS: u64 = 200;
 /// loss rate when probing for bandwidth (the default is 2%).
 const LOSS_THRESH: f64 = 0.02;
 
+/// The least RTT excess the rttvar compensation makes room for, see [`Bbr3::rttvar_cwnd`].
+const RTTVAR_CWND_FLOOR: Duration = Duration::from_millis(30);
+
 /// equivalent to BBR.Beta: A constant specifying the default multiplicative decrease to make upon
 /// each round trip during which the connection detects packet loss (the value is 0.7).
 const BETA: f64 = 0.7;
@@ -464,6 +467,7 @@ pub struct Bbr3 {
     rttvar_thresh: f64,
     /// The smoothed RTT of the last ACK
     srtt: Duration,
+    rttvar: Duration,
     /// xquic's BBRv2+ fast convergence, see [`Bbr3Config::fast_convergence`]
     fast_convergence: bool,
     /// For fast convergence: the RTT of the last round and of this one, each a 1/8 EWMA of the
@@ -761,6 +765,7 @@ impl Bbr3 {
             max_rtt_filter: MaxFilter::new(RTTVAR_FILTER_LEN),
             rttvar_thresh: 2.0,
             srtt: Duration::ZERO,
+            rttvar: Duration::ZERO,
             fast_convergence: config.fast_convergence,
             round_rtts: None,
             extra_acked: 0,
@@ -1609,7 +1614,17 @@ impl Bbr3 {
         if max_rtt_us < (1.0 + self.rttvar_thresh) * self.min_rtt.as_micros() as f64 {
             return 0;
         }
-        (self.bw * self.srtt.saturating_sub(self.min_rtt).as_secs_f64()) as u64
+        // Unlike xquic, at most twice the RTT variance: as much as jitter or ACK bursts swing
+        // the RTT, but not a standing queue, which raises srtt with little variance. Uncapped,
+        // connections sharing a bottleneck (omr-qvpn's shards) each took the queue the others
+        // built for jitter and grew it without bound. The floor adds at most as much delay
+        // whatever their number. Without it, one low sample held a 50 Mbit/s path with 8 ms of
+        // jitter, 7 ms at the least and 42 under load, at 30.
+        let excess = Ord::min(
+            self.srtt.saturating_sub(self.min_rtt),
+            Ord::max(2 * self.rttvar, RTTVAR_CWND_FLOOR),
+        );
+        (self.bw * excess.as_secs_f64()) as u64
     }
 
     /// equivalent to BBRQuantizationBudget <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.6.4.2-2>
@@ -2007,6 +2022,7 @@ impl Bbr3 {
         rtt: &RttEstimator,
     ) {
         self.srtt = rtt.get();
+        self.rttvar = rtt.var();
         self.check_recovery_done(sent);
         self.delivered += bytes;
         self.delivered_time = Some(now);
@@ -2908,34 +2924,43 @@ mod test {
     }
 
     #[test]
-    fn rttvar_compensation_follows_xquic() {
+    fn rttvar_compensation_follows_xquic_up_to_twice_rttvar() {
         let mut config = Bbr3Config::default();
         config.rttvar_compensation(true);
         let mut bbr3 = Bbr3::new(Arc::new(config), 1500);
         assert_eq!(bbr3.rttvar_cwnd(), 0, "no min RTT yet");
-        bbr3.min_rtt = Duration::from_micros(100);
-        bbr3.srtt = Duration::from_micros(300);
-        bbr3.bw = 1e9; // bytes/s
-        bbr3.max_rtt_filter.update_max(0, 300);
+        bbr3.min_rtt = Duration::from_millis(100);
+        bbr3.srtt = Duration::from_millis(300);
+        bbr3.rttvar = Duration::from_millis(100);
+        bbr3.bw = 1e6; // bytes/s
+        bbr3.max_rtt_filter.update_max(0, 300_000);
         assert_eq!(bbr3.rttvar_cwnd(), 0, "not in Startup");
         bbr3.full_bw_reached = true;
         bbr3.max_rtt_filter = MaxFilter::new(RTTVAR_FILTER_LEN);
-        bbr3.max_rtt_filter.update_max(0, 299);
+        bbr3.max_rtt_filter.update_max(0, 299_000);
         assert_eq!(
             bbr3.rttvar_cwnd(),
             0,
             "until Drain ends, the max must reach 3 x min_rtt"
         );
-        bbr3.max_rtt_filter.update_max(0, 300);
+        bbr3.max_rtt_filter.update_max(0, 300_000);
         assert_eq!(bbr3.rttvar_cwnd(), 200_000, "bw * (srtt - min_rtt)");
         bbr3.rttvar_thresh = 1.0;
         bbr3.max_rtt_filter = MaxFilter::new(RTTVAR_FILTER_LEN);
-        bbr3.max_rtt_filter.update_max(0, 200);
+        bbr3.max_rtt_filter.update_max(0, 200_000);
         assert_eq!(
             bbr3.rttvar_cwnd(),
             200_000,
             "after Drain, 2 x min_rtt is enough"
         );
+        bbr3.rttvar = Duration::from_millis(40);
+        assert_eq!(
+            bbr3.rttvar_cwnd(),
+            80_000,
+            "a steady srtt (a standing queue): at most bw * 2 x rttvar"
+        );
+        bbr3.rttvar = Duration::from_millis(2);
+        assert_eq!(bbr3.rttvar_cwnd(), 30_000, "30 ms are always allowed");
         bbr3.rttvar_compensation = false;
         assert_eq!(bbr3.rttvar_cwnd(), 0, "off");
     }

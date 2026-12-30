@@ -873,6 +873,11 @@ impl RttEstimator {
         self.get().max(self.latest)
     }
 
+    /// The RTT variance (RFC 6298's mean deviation).
+    pub(crate) fn var(&self) -> Duration {
+        self.var
+    }
+
     /// Minimum RTT registered so far for this estimator.
     pub fn min(&self) -> Duration {
         self.min
