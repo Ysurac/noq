@@ -1474,20 +1474,12 @@ impl Connection {
 
         let path = self.path_data(path_id);
 
-        // `C.send_quantum` bounds one aggregate scheduled and transmitted together as a unit,
-        // which for a GSO batch is its datagram count. Controllers that don't compute one leave
-        // the batch bounded only by what the caller offered.
-        // <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.6.3>
-        // Nothing `poll_transmit_on_path` does alters these, so one snapshot serves the whole call.
-        let controller_metrics = path.congestion.metrics();
-        let max_datagrams = match controller_metrics.send_quantum {
-            Some(send_quantum) => {
-                let datagrams = send_quantum / u64::from(path.current_mtu());
-                let datagrams = usize::try_from(datagrams).unwrap_or(usize::MAX);
-                max_datagrams.min(NonZeroUsize::new(datagrams).unwrap_or(NonZeroUsize::MIN))
-            }
-            None => max_datagrams,
-        };
+        // Not cut at `C.send_quantum` (1 ms at the pacing rate): the pacer, checked for each
+        // datagram, ends the batch when its credit does. Paths take turns, one batch each, and
+        // with a batch per quantum a path sent at most a quantum per round: 80% of its pacing
+        // rate when a round over 24 paths took 1.2-1.5 ms (encryption on the connection's
+        // thread), too little for BBR's probes to raise its estimate (1 UDP flow stuck at
+        // 1.5-2 Gbit/s over 24 Starlink-like links, `SendThread = false`).
 
         // Set the segment size to this path's MTU for on-path data.
         let pmtu = path.current_mtu().into();

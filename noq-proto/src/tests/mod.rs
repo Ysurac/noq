@@ -5432,8 +5432,7 @@ fn cwnd_limited_is_not_reported_when_only_pacing_blocks() {
     );
 }
 
-/// A controller that never limits the window or the rate, but reports a small send quantum, so
-/// the quantum is the only thing that can bound an aggregate handed to the NIC.
+/// A controller that never limits the window or the rate, but reports a small send quantum
 #[derive(Debug, Clone)]
 struct FixedQuantumController {
     send_quantum: u64,
@@ -5476,11 +5475,11 @@ impl ControllerFactory for FixedQuantumController {
     }
 }
 
-/// `C.send_quantum` bounds the size of one aggregate scheduled and transmitted together, which
-/// for a GSO batch means the number of datagrams written in a single call.
+/// A GSO batch takes what the pacer has credit for, not one `C.send_quantum`: cut at the
+/// quantum, a path sent no more than a quantum per round of the paths' turns.
 #[test]
-fn send_quantum_bounds_the_gso_batch() {
-    /// Datagrams the reported quantum should permit per batch.
+fn send_quantum_does_not_cut_the_gso_batch() {
+    /// Datagrams in the reported quantum.
     const QUANTUM_DATAGRAMS: usize = 3;
     /// Datagrams the caller is willing to accept, well above the quantum.
     const MAX_DATAGRAMS: NonZeroUsize = NonZeroUsize::new(10).expect("non zero");
@@ -5513,9 +5512,10 @@ fn send_quantum_bounds_the_gso_batch() {
         Some(segment_size) => buf.len().div_ceil(segment_size),
         None => 1,
     };
-    assert!(
-        datagrams <= QUANTUM_DATAGRAMS,
-        "batched {datagrams} datagrams, over the {QUANTUM_DATAGRAMS} the send quantum allows"
+    assert_eq!(
+        datagrams,
+        MAX_DATAGRAMS.get(),
+        "batch cut below what the caller and the pacer allow"
     );
 }
 
