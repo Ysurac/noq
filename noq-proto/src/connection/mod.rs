@@ -3499,7 +3499,30 @@ impl Connection {
         pns.quiet_since = Some(now);
         let path_data = self.path_data_mut(path_id);
         path_data.pto_count = path_data.pto_count.saturating_add(1);
+        if path_data.mtud.on_pto(now) {
+            self.on_mtu_lowered(path_id);
+        }
         self.set_loss_detection_timer(now, path_id);
+    }
+
+    /// Follows a path's MTU down: datagrams that no longer fit cannot be sent.
+    fn on_mtu_lowered(&mut self, path_id: PathId) {
+        let path = self.path_data_mut(path_id);
+        path.congestion.on_mtu_update(path.mtud.current_mtu());
+        self.drop_oversized_datagrams();
+        self.path_stats.get_mut(path_id).black_holes_detected += 1;
+    }
+
+    /// Drops the queued datagrams the paths' MTU no longer carries: at the head of the queue, one
+    /// holds back all others for ever.
+    fn drop_oversized_datagrams(&mut self) {
+        if let Some(max_datagram_size) = self.datagrams().max_size()
+            && self.datagrams.outgoing.drop_oversized(max_datagram_size)
+            && self.datagrams.send_blocked
+        {
+            self.datagrams.send_blocked = false;
+            self.events.push_back(Event::DatagramsUnblocked);
+        }
     }
 
     /// Detect any lost packets
@@ -3758,15 +3781,7 @@ impl Connection {
 
             let path = self.path_data_mut(path_id);
             if path.mtud.black_hole_detected(now) {
-                path.congestion.on_mtu_update(path.mtud.current_mtu());
-                if let Some(max_datagram_size) = self.datagrams().max_size()
-                    && self.datagrams.outgoing.drop_oversized(max_datagram_size)
-                    && self.datagrams.send_blocked
-                {
-                    self.datagrams.send_blocked = false;
-                    self.events.push_back(Event::DatagramsUnblocked);
-                }
-                self.path_stats.get_mut(path_id).black_holes_detected += 1;
+                self.on_mtu_lowered(path_id);
             }
 
             // Don't apply congestion penalty for lost ack-only packets
@@ -7602,6 +7617,8 @@ impl Connection {
         if !self.scheduling() {
             return;
         }
+        // A path added since may carry less than the queued datagrams were sized for.
+        let max = self.datagrams().max_size().unwrap_or(0);
         // Built once per pass: only the picked path's room changes while datagrams are handed out.
         let mut views = core::mem::take(&mut self.path_views);
         views.clear();
@@ -7611,6 +7628,10 @@ impl Connection {
                 .map(|(id, path)| self.path_view(*id, path)),
         );
         while let Some(head) = self.datagrams.outgoing.head() {
+            if head.data.len() > max {
+                self.drop_oversized_datagrams();
+                continue;
+            }
             // The scheduler reads the next datagram's first bytes too: the queue is long, so
             // they are cold.
             self.datagrams.outgoing.prefetch(1);

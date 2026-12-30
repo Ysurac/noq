@@ -2051,7 +2051,12 @@ fn idle_timeout() {
 #[test]
 fn late_ack_does_not_extend_idle_timeout() {
     let _guard = subscribe();
-    let mut pair = Pair::default();
+    // An MTU probe sent while idle restarts the timer, as any ack-eliciting packet does.
+    let mut transport = TransportConfig::default();
+    transport.mtu_discovery_config(None);
+    let mut server = server_config();
+    server.transport = Arc::new(transport);
+    let mut pair = Pair::new(Default::default(), server);
     let (_, server_ch) = pair.connect();
     pair.routes.set_latency(Duration::from_secs(10));
     pair.server_conn_mut(server_ch).ping();
