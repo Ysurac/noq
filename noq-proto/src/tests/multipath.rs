@@ -3029,3 +3029,42 @@ fn paths_pace_startup_from_measured_rtt() -> TestResult {
     }
     Ok(())
 }
+
+/// RFC 10069 §4.3: a status may name a path not in use yet, so one that overtakes the path's
+/// first packet counts once the path exists.
+#[test]
+fn a_status_ahead_of_its_path_is_kept() -> TestResult {
+    let _guard = subscribe();
+    let client_addr_two = "[::1:2]:1".parse()?;
+    let server_addr_two = "[::2:2]:1".parse()?;
+    let mut pair = ConnPair::builder()
+        .enable_multipath()
+        .with_routes(ManyToManyRouting::from_routes(
+            [(Pair::CLIENT_ADDR, 0), (client_addr_two, 1)],
+            [(Pair::SERVER_ADDR, 0), (server_addr_two, 1)],
+        ))
+        .connect();
+    pair.drive();
+    let route = FourTuple {
+        remote: server_addr_two,
+        local_ip: None,
+    };
+    let id = pair.open_path(Client, route, PathStatus::Backup)?;
+    pair.drive_client();
+    // The packet that opens the path arrives last.
+    let mut packets = Vec::new();
+    while let Some(p) = pair.server.inbound.pop_last() {
+        packets.push(p);
+    }
+    let at = packets.iter().map(|p| p.0).max().unwrap();
+    for (_, p) in packets {
+        pair.server.inbound.push(at, p);
+    }
+    pair.advance_time();
+    pair.drive_server();
+    assert_eq!(
+        pair.remote_path_status(Server, id),
+        Some(PathStatus::Backup)
+    );
+    Ok(())
+}

@@ -334,6 +334,10 @@ pub struct Connection {
     /// time after a path is abandoned.
     abandoned_paths: AbandonedPaths,
 
+    /// Statuses the peer sent for paths no packet has opened yet: they may travel on a faster
+    /// path. Applied when the path is created.
+    early_path_status: BTreeMap<PathId, paths::PathStatusState>,
+
     /// State for n0's (<https://n0.computer>) nat traversal protocol.
     n0_nat_traversal: n0_nat_traversal::State,
     qlog: QlogSink,
@@ -472,6 +476,7 @@ impl Connection {
             remote_max_path_id: PathId::ZERO,
             max_path_id_with_cids: PathId::ZERO,
             abandoned_paths: Default::default(),
+            early_path_status: Default::default(),
 
             n0_nat_traversal: Default::default(),
             qlog,
@@ -1037,6 +1042,9 @@ impl Connection {
         );
 
         data.validated = validated;
+        if let Some(status) = self.early_path_status.remove(&path_id) {
+            data.status = status;
+        }
         if let Some(initial_rtt) = initial_rtt {
             data.rtt.reset_initial_rtt(initial_rtt);
         }
@@ -6543,7 +6551,10 @@ impl Connection {
                 self.qlog.with_time(now),
             );
 
-            if is_multipath_negotiated && !path.validated && path.pending_challenge {
+            if is_multipath_negotiated
+                && !path.validated
+                && path.local_status() == PathStatus::Backup
+            {
                 // queue informing the path status along with the challenge
                 space.pending.path_status.insert(path_id);
             }
@@ -7669,10 +7680,12 @@ impl Connection {
     fn on_path_status(&mut self, path_id: PathId, status: PathStatus, status_seq_no: VarInt) {
         let fresh = match self.paths.get_mut(&path_id) {
             Some(path) => path.data.status.remote_update(status, status_seq_no),
-            None => {
-                debug!("PATH_STATUS_AVAILABLE received unknown path {:?}", path_id);
-                true
-            }
+            None if self.abandoned_paths.contains(&path_id) => false,
+            None => self
+                .early_path_status
+                .entry(path_id)
+                .or_default()
+                .remote_update(status, status_seq_no),
         };
         // A repeated status (one we announce again, or a retransmission) is no news.
         if !fresh {
