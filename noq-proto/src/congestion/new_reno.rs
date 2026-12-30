@@ -161,6 +161,8 @@ impl Controller for NewReno {
             pacing_rate: None,
             send_quantum: None,
             bandwidth_estimate: None,
+            startup: false,
+            link_rate: None,
         }
     }
 

@@ -7655,6 +7655,7 @@ impl Connection {
             && !self.abandoned_paths.contains(&path_id)
             && data.validated;
         let stats = self.path_stats.get(path_id).unwrap_or_default();
+        let metrics = data.congestion.metrics();
         PathView {
             id: path_id,
             status: data.local_status(),
@@ -7672,7 +7673,8 @@ impl Connection {
             cwnd: data.congestion.window(),
             in_flight: data.in_flight.bytes,
             pto_count: data.pto_count,
-            bandwidth_estimate: data.congestion.metrics().bandwidth_estimate,
+            bandwidth_estimate: metrics.bandwidth_estimate,
+            startup: metrics.startup,
             sent_bytes: stats.sent_bytes,
             lost_bytes: stats.lost_bytes,
             sent_packets: stats.sent_packets,

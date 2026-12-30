@@ -270,6 +270,8 @@ pub trait Controller: Send + Sync + core::fmt::Debug {
             pacing_rate: None,
             send_quantum: None,
             bandwidth_estimate: None,
+            startup: false,
+            link_rate: None,
         }
     }
 
@@ -299,6 +301,12 @@ pub struct ControllerMetrics {
     pub send_quantum: Option<u64>,
     /// Estimated sustainable path bandwidth (bits/s).
     pub bandwidth_estimate: Option<u64>,
+    /// Whether the controller is still in Startup: `bandwidth_estimate` is what was sent so
+    /// far, not yet what the path carries. False for controllers without an estimate.
+    pub startup: bool,
+    /// The rate the path carries (bytes/s), once known: past Startup, or earlier if a burst showed
+    /// it. `None` for controllers without an estimate.
+    pub link_rate: Option<u64>,
 }
 
 /// Constructs controllers on demand

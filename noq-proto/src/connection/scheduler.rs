@@ -68,6 +68,8 @@ pub struct PathView {
     pub pto_count: u32,
     /// Congestion controller's bandwidth estimate, in bits per second
     pub bandwidth_estimate: Option<u64>,
+    /// Whether the congestion controller is still in Startup, its estimate still growing
+    pub startup: bool,
     /// QUIC bytes sent on the path, ACK-only packets excluded
     pub sent_bytes: u64,
     /// Bytes declared lost

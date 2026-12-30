@@ -120,6 +120,23 @@ const FULL_BW_GROWTH: f64 = 1.25;
 /// maximum number of rounds needed before we consider that the pipe is full <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.1.2-6>
 const MAX_FULL_BW_COUNT: u64 = 3;
 
+/// RTT rise over a burst that shows the link's rate ([`Bbr3::measure_startup_link`]): the RTT
+/// jumps of a satellite link stay below
+const STARTUP_LINK_RTT_RISE: Duration = Duration::from_millis(50);
+/// The same on an RTT of at least [`STARTUP_LINK_LONG_RTT`], where the overshoot lasts longest,
+/// without the largest step of the climb: a queue builds gradually, a jump comes at once
+const STARTUP_LINK_LONG_RTT_RISE: Duration = Duration::from_millis(15);
+/// See [`STARTUP_LINK_LONG_RTT_RISE`]
+const STARTUP_LINK_LONG_RTT: Duration = Duration::from_millis(100);
+/// Packets a burst must have delivered to show the link's rate: one late ACK shows nothing
+const STARTUP_LINK_MIN_PACKETS: u64 = 32;
+/// Pacing gain over that rate: `max_bw` can still grow by [`FULL_BW_GROWTH`] a round
+const STARTUP_LINK_PACING_GAIN: f64 = 1.25;
+/// Window over that rate, in BDPs, for a flow that comes in bursts
+const STARTUP_LINK_CWND_GAIN: f64 = 1.5;
+/// The same for a backlog, which keeps the whole window in flight
+const STARTUP_LINK_BACKLOG_CWND_GAIN: f64 = 1.1;
+
 /// equivalent to BBRStartupFullLossCnt: the minimum number of discontiguous loss
 /// events observed within a single round trip before the STARTUP high-loss
 /// estimator is allowed to exit STARTUP.
@@ -330,6 +347,17 @@ impl From<BbrRateSample> for InflightSample {
     }
 }
 
+/// Start of a burst in STARTUP and how the RTT climbed since: see [`Bbr3::measure_startup_link`]
+#[derive(Debug, Clone)]
+struct StartupBurst {
+    start: Instant,
+    delivered: u64,
+    rtt: Duration,
+    last_rtt: Duration,
+    /// Largest climb from one ACK to the next
+    step: Duration,
+}
+
 /// Experimental! Use at your own risk.
 ///
 /// Aims for reduced buffer bloat and improved performance over high bandwidth-delay product
@@ -387,6 +415,13 @@ pub struct Bbr3 {
     /// calculating the pacing rate that will allow the sending rate to double each round (4 *
     /// ln(2) ~= 2.77) BBRStartupPacingGain; used in Startup mode for BBR.pacing_gain. <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.6.1>
     startup_pacing_gain: f64,
+    /// See [`Bbr3Config::startup_windows_per_rtt`]
+    startup_windows_per_rtt: f64,
+    /// Whether a packet of this round waited in a queue of our own
+    /// Link rate that a burst showed in STARTUP, 0 if none: see [`Self::measure_startup_link`]
+    startup_link_bw: f64,
+    /// The burst being measured
+    startup_burst: Option<StartupBurst>,
     /// equivalent to BBR.DrainPacingGain: A constant specifying the pacing gain value used in
     /// Drain mode, to attempt to drain the estimated queue at the bottleneck link in one
     /// round-trip or less. As noted in BBRDrainPacingGain, any value at or below 1 /
@@ -747,6 +782,9 @@ impl Bbr3 {
             send_quantum: 2 * smss, /* we start high, but it will be adjusted in set_send_quantum <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.6.3> */
             pacing_gain: startup_pacing_gain,
             startup_pacing_gain,
+            startup_windows_per_rtt: config.startup_windows_per_rtt,
+            startup_link_bw: 0.0,
+            startup_burst: None,
             default_pacing_gain,
             probe_bw_down_pacing_gain,
             probe_bw_up_pacing_gain,
@@ -854,6 +892,7 @@ impl Bbr3 {
         self.update_latest_delivery_signals();
         self.update_congestion_signals(p);
         self.update_ack_aggregation(newly_acked, now);
+        self.measure_startup_link(now);
         self.check_full_bw_reached();
         self.check_startup_done();
         self.check_drain_done(now);
@@ -1000,6 +1039,74 @@ impl Bbr3 {
         self.extra_acked_filter.set_window(filter_len);
         self.extra_acked_filter.update_max(self.round_count, extra);
         self.extra_acked = self.extra_acked_filter.get_max();
+    }
+
+    /// With [`Bbr3Config::startup_windows_per_rtt`]: measures the link's rate from the first burst
+    /// that queues, and bounds STARTUP by it.
+    ///
+    /// While a burst sent faster than the link drains, the RTT climbs and its ACKs come at the
+    /// link's rate. `max_bw` gets there rounds later, as each of its samples spans a whole RTT,
+    /// and STARTUP had put two BDPs in flight by then: 300 ms of queue at 240 ms RTT. A flow that
+    /// comes in bursts is also app-limited in every round, so [`Self::check_full_bw_reached`]
+    /// never ends STARTUP for it.
+    ///
+    /// Not an end of STARTUP: a wrong measure would cost most of the rate. Bounded, the rate
+    /// still finds a faster link, and growth lifts the bound.
+    fn measure_startup_link(&mut self, now: Instant) {
+        if self.startup_windows_per_rtt <= 0.0 || self.full_bw_reached {
+            return;
+        }
+        let Some(rs) = self.rs else { return };
+        if self.max_bw > self.startup_link_bw * FULL_BW_GROWTH {
+            self.startup_link_bw = 0.0;
+        }
+        if let Some(burst) = &mut self.startup_burst {
+            burst.step = burst.step.max(rs.rtt.saturating_sub(burst.last_rtt));
+            burst.last_rtt = rs.rtt;
+            let rise = rs.rtt.saturating_sub(burst.rtt);
+            let elapsed = now - burst.start;
+            // Sent at 1.5 times the link's rate or more: the RTT climbs a third of the time.
+            if !rise.is_zero() && elapsed <= rise * 3 + Duration::from_millis(20) {
+                let bytes = self.delivered - burst.delivered;
+                let bw = bytes as f64 / elapsed.as_secs_f64();
+                let queued = if self.min_rtt >= STARTUP_LINK_LONG_RTT {
+                    rise.saturating_sub(burst.step) >= STARTUP_LINK_LONG_RTT_RISE
+                } else {
+                    rise >= STARTUP_LINK_RTT_RISE
+                };
+                // Below what the link already carried, it is a delay jump, not a queue.
+                if queued
+                    && bytes >= STARTUP_LINK_MIN_PACKETS * self.smss
+                    && bw >= 0.9 * self.max_bw
+                {
+                    self.startup_link_bw = bw.max(self.startup_link_bw);
+                }
+                return;
+            }
+        }
+        self.startup_burst = Some(StartupBurst {
+            start: now,
+            delivered: self.delivered,
+            rtt: rs.rtt,
+            last_rtt: rs.rtt,
+            step: Duration::ZERO,
+        });
+    }
+
+    /// See [`ControllerMetrics::link_rate`]
+    fn link_rate(&self) -> Option<u64> {
+        let bw = if self.full_bw_reached {
+            self.max_bw
+        } else {
+            self.startup_link_bw
+        };
+        (bw > 0.0).then_some(bw as u64)
+    }
+
+    /// The rate that bounds STARTUP, if a burst showed the link's
+    fn startup_link(&self) -> Option<f64> {
+        (self.startup_link_bw > 0.0 && !self.full_bw_reached)
+            .then(|| self.startup_link_bw.max(self.bw))
     }
 
     /// equivalent to BBRCheckFullBWReached <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.1.2-6>
@@ -1619,6 +1726,15 @@ impl Bbr3 {
         } else if self.cwnd < self.max_inflight || self.delivered < self.initial_cwnd {
             self.cwnd += newly_acked;
         }
+        if let Some(bw) = self.startup_link() {
+            let gain = if self.app_limited != 0 {
+                STARTUP_LINK_CWND_GAIN
+            } else {
+                STARTUP_LINK_BACKLOG_CWND_GAIN
+            };
+            let cap = gain * bw * self.min_rtt.as_secs_f64();
+            self.cwnd = Ord::min(self.cwnd, cap as u64);
+        }
         self.cwnd = Ord::max(self.cwnd, self.min_pipe_cwnd);
         self.bound_cwnd_for_probe_rtt();
         self.bound_cwnd_for_model();
@@ -1763,8 +1879,16 @@ impl Bbr3 {
         if !self.has_seen_rtt && self.min_rtt != Duration::from_secs(u64::MAX) {
             self.init_pacing_rate_from_rtt();
         }
-        let rate = gain * self.bw * (100.0 - self.pacing_margin_percent) / 100.0;
-        if self.full_bw_reached || rate > self.pacing_rate {
+        let mut rate = gain * self.bw * (100.0 - self.pacing_margin_percent) / 100.0;
+        if self.has_seen_rtt && !self.full_bw_reached && self.app_limited != 0 {
+            let rtt = Ord::max(self.min_rtt, Duration::from_micros(1));
+            rate = rate.max(self.startup_windows_per_rtt * self.cwnd as f64 / rtt.as_secs_f64());
+        }
+        let link = self.startup_link();
+        if let Some(bw) = link {
+            rate = STARTUP_LINK_PACING_GAIN * bw;
+        }
+        if self.full_bw_reached || link.is_some() || rate > self.pacing_rate {
             self.pacing_rate = rate;
         }
     }
@@ -2313,6 +2437,8 @@ impl Bbr3 {
             pacing_rate: Some(math::round(self.pacing_rate) as u64),
             send_quantum: Some(self.send_quantum),
             bandwidth_estimate: (bw > 0.0).then_some(math::round(bw * 8.0) as u64),
+            startup: !self.full_bw_reached,
+            link_rate: self.link_rate(),
         }
     }
 
@@ -2533,9 +2659,27 @@ pub struct Bbr3Config {
     default_cwnd_gain: Option<f64>,
     rttvar_compensation: bool,
     fast_convergence: bool,
+    startup_windows_per_rtt: f64,
 }
 
 impl Bbr3Config {
+    /// In Startup, while application-limited, paces no slower than this many congestion windows
+    /// per min RTT. 0, the default, leaves BBR's own rate, as does a backlog, whose Startup
+    /// would overshoot.
+    ///
+    /// For traffic that has a congestion control of its own, as a tunnel's: BBR paces from
+    /// what was delivered so far, so a new path held each burst of an inner TCP's slow start
+    /// for a third of an RTT, which that TCP's HyStart takes for a full link. The window still
+    /// bounds what is in flight.
+    ///
+    /// Once a burst queues for 50 ms (15 on an RTT of 100 ms or more), its ACKs show the link's
+    /// rate. From then on Startup paces at 1.25 times that rate, with a window of 1.5 BDPs (1.1 for
+    /// a backlog), until the bandwidth outgrows it.
+    pub fn startup_windows_per_rtt(&mut self, windows: f64) -> &mut Self {
+        self.startup_windows_per_rtt = windows;
+        self
+    }
+
     /// Default limit on the amount of outstanding data in bytes.
     ///
     /// Recommended value: `min(10 * max_datagram_size, max(2 * max_datagram_size, 14720))`
@@ -2591,6 +2735,7 @@ impl Default for Bbr3Config {
             default_cwnd_gain: None,
             rttvar_compensation: false,
             fast_convergence: false,
+            startup_windows_per_rtt: 0.0,
         }
     }
 }
@@ -3079,6 +3224,7 @@ mod test {
             default_cwnd_gain: None,
             rttvar_compensation: false,
             fast_convergence: false,
+            startup_windows_per_rtt: 0.0,
         };
         let mut bbr3 = Bbr3::new(Arc::new(config), 2500);
         bbr3.pick_probe_wait();
@@ -8446,6 +8592,89 @@ mod test {
         }
         assert_eq!(sim.bbr.state, BbrState::Startup);
         assert_eq!(sim.bbr.pacing_rate, startup_rate(10 * MS));
+    }
+
+    /// `startup_windows_per_rtt` is a floor in Startup only, and not for a backlog.
+    #[test]
+    fn startup_windows_per_rtt_floors_pacing() {
+        let mut sim = scripted();
+        sim.bbr.startup_windows_per_rtt = 8.0;
+        sim.round(0, 2, 10 * MS);
+        assert_eq!(sim.bbr.pacing_rate, startup_rate(10 * MS));
+        // A burst, then nothing more to send.
+        sim.send(10 * MS, 2);
+        sim.starve();
+        let cwnd = sim.bbr.cwnd as f64;
+        sim.ack(20 * MS, [2, 3], false);
+        assert_eq!(sim.bbr.pacing_rate, 8.0 * cwnd / 0.01);
+        sim.bbr.full_bw_reached = true;
+        sim.bbr.set_pacing_rate_with_gain(1.0);
+        assert!(sim.bbr.pacing_rate <= sim.bbr.bw);
+    }
+
+    /// `count` packets sent at once over a 100 ms RTT, ACKed one by one every `gap_ns`, `late_ns`
+    /// late. Returns when the last ACK came.
+    fn burst(sim: &mut Sim, t: u64, count: u64, gap_ns: u64, late_ns: u64) -> u64 {
+        let first = sim.pn;
+        sim.send(t, count);
+        sim.starve();
+        for i in 0..count {
+            sim.ack(t + 100 * MS + late_ns + i * gap_ns, [first + i], false);
+        }
+        t + 100 * MS + late_ns + count * gap_ns
+    }
+
+    /// The first burst that queues shows the link's rate, long before `max_bw` does, and bounds
+    /// Startup until the link turns out faster.
+    #[test]
+    fn startup_burst_shows_the_link_rate() {
+        let mut sim = scripted();
+        sim.bbr.startup_windows_per_rtt = 8.0;
+        // Room for a whole burst: a full window is not application-limited.
+        sim.bbr.cwnd = 1_000_000;
+        // 1200 bytes a millisecond
+        let t = burst(&mut sim, 0, 100, MS, 0);
+        let link = sim.bbr.startup_link_bw;
+        assert!((1.1e6..1.3e6).contains(&link), "{link}");
+        assert!(sim.bbr.max_bw < 0.6 * link, "{}", sim.bbr.max_bw);
+        assert!(!sim.bbr.full_bw_reached);
+        assert_eq!(sim.bbr.state, BbrState::Startup);
+        assert_eq!(sim.bbr.pacing_rate, 1.25 * link);
+        assert!(sim.bbr.cwnd as f64 <= 1.5 * link * 0.1);
+        // A link 10 times as fast shows as soon.
+        sim.bbr.cwnd = 1_000_000;
+        burst(&mut sim, t, 250, MS / 10, 0);
+        let link = sim.bbr.startup_link_bw;
+        assert!((1.1e7..1.3e7).contains(&link), "{link}");
+        assert!(sim.bbr.pacing_rate > 2.0 * sim.bbr.bw);
+    }
+
+    /// On an RTT of 100 ms the first 15 ms of a queue show the link's rate.
+    #[test]
+    fn long_rtt_shows_the_link_rate_early() {
+        let mut sim = scripted();
+        sim.bbr.startup_windows_per_rtt = 8.0;
+        sim.bbr.cwnd = 1_000_000;
+        burst(&mut sim, 0, 40, MS, 0);
+        let link = sim.bbr.startup_link_bw;
+        assert!((1.1e6..1.3e6).contains(&link), "{link}");
+    }
+
+    /// RTT jumps, as on a satellite link, and late ACKs of a few packets show no link rate.
+    #[test]
+    fn rtt_jumps_show_no_link_rate() {
+        for (count, late) in [(40, 45 * MS), (40, 150 * MS), (10, 80 * MS)] {
+            let mut sim = scripted();
+            sim.bbr.startup_windows_per_rtt = 8.0;
+            sim.bbr.cwnd = 1_000_000;
+            sim.send(0, count);
+            sim.starve();
+            sim.ack(100 * MS, [0], false);
+            for i in 1..count {
+                sim.ack(100 * MS + late + i * MS / 10, [i], false);
+                assert_eq!(sim.bbr.startup_link_bw, 0.0);
+            }
+        }
     }
 
     /// Measured bandwidth still raises the recalibrated rate during Startup.

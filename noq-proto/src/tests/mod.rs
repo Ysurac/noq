@@ -5371,6 +5371,8 @@ impl Controller for PacingOnlyController {
             pacing_rate: Some(125_000),
             send_quantum: Some(2 * 1200),
             bandwidth_estimate: None,
+            startup: false,
+            link_rate: None,
         }
     }
 
@@ -5453,6 +5455,8 @@ impl Controller for FixedQuantumController {
             pacing_rate: Some(1_000_000_000),
             send_quantum: Some(self.send_quantum),
             bandwidth_estimate: None,
+            startup: false,
+            link_rate: None,
         }
     }
 
