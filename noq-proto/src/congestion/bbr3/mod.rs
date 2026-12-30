@@ -2378,6 +2378,15 @@ impl Controller for Bbr3 {
         Self::window(self)
     }
 
+    /// ProbeRTT halves the window for half a second: a queue sized by it would overflow just as
+    /// the path sends less.
+    fn buffer_window(&self) -> u64 {
+        match self.state {
+            BbrState::ProbeRtt => Ord::max(self.prior_cwnd, self.cwnd),
+            _ => self.cwnd,
+        }
+    }
+
     fn clone_box(&self) -> Box<dyn Controller> {
         Self::clone_box(self)
     }
@@ -8740,6 +8749,8 @@ mod test {
         assert_eq!(sim.bbr.state, BbrState::ProbeRtt);
         let saved = sim.bbr.prior_cwnd;
         assert!(sim.bbr.cwnd < saved);
+        // Queues sized by the window keep their size meanwhile.
+        assert_eq!(Controller::buffer_window(&sim.bbr), saved);
 
         sim.send(20 * MS, 1);
         sim.lose(25 * MS, sim.pn - 1);

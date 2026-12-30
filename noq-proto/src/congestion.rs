@@ -254,6 +254,12 @@ pub trait Controller: Send + Sync + core::fmt::Debug {
     /// Number of ack-eliciting bytes that may be in flight
     fn window(&self) -> u64;
 
+    /// The window to size buffers by: [`Self::window`], or the one from before a short probe that
+    /// lowers it on purpose
+    fn buffer_window(&self) -> u64 {
+        self.window()
+    }
+
     /// Retrieve implementation-specific metrics used to populate connection statistics and `qlog`
     /// traces when they are enabled. This is also used to alter the pacing of the connection with
     /// `pacing_rate` and `send_quantum`.
