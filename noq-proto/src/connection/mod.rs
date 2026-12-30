@@ -1316,7 +1316,11 @@ impl Connection {
                 && path.data.validated
             {
                 found.1 = true;
-                if path.data.local_status() == PathStatus::Available {
+                // One that stopped answering does not hold the backup paths back: their ACKs went
+                // out on it and were lost, and the peer took the backup path for dead as well.
+                if path.data.local_status() == PathStatus::Available
+                    && path.data.pto_count < DEAD_PATH_PTOS
+                {
                     found.0 = true;
                     break;
                 }
@@ -8366,6 +8370,9 @@ fn get_max_ack_delay(params: &TransportParameters) -> Duration {
 
 /// Prevents overflow and improves behavior in extreme circumstances.
 const MAX_BACKOFF_EXPONENT: u32 = 16;
+
+/// Consecutive PTOs after which a path counts as dead while another answers, as in xquic.
+const DEAD_PATH_PTOS: u32 = 3;
 
 /// The max interval between successive tail-loss probes.
 ///
