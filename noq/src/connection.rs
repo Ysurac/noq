@@ -273,14 +273,17 @@ impl Future for ConnectionDriver {
                 return Poll::Ready(Ok(()));
             }
         };
+        conn.drain_outbox(&self.0.shared);
         let mut keep_going = conn.drive_transmit(cx)? | more_events;
         // If a timer expires, there might be more to transmit. When we transmit something, we
         // might need to reset a timer. Hence, we must loop until neither happens.
         keep_going |= conn.drive_timer(cx);
         conn.forward_endpoint_events();
         conn.forward_app_events(&self.0.shared);
+        conn.fill_inbox(&self.0.shared);
 
         if !conn.inner.is_drained() {
+            keep_going |= conn.publish_outbox(&self.0.shared, (!keep_going).then(|| cx.waker()));
             if keep_going {
                 // If the connection hasn't processed all tasks, schedule it again
                 cx.waker().wake_by_ref();
@@ -799,6 +802,115 @@ impl Connection {
             .max_size()
     }
 
+    /// Hands `datagrams`, in order, to the connection without waiting for its lock, which the
+    /// driver holds for whole transmit rounds: the driver moves them into the send buffer at
+    /// its next poll, before it transmits.
+    ///
+    /// Takes the longest prefix that fits in the room the send buffer had at the driver's last
+    /// poll and returns its length. When it takes fewer than offered, [`Self::outbox_room`]
+    /// resolves once a quarter of the buffer is free again. Unpinned, like
+    /// [`Self::send_many_datagrams_on`] with no path and `drop` false; rejects the whole batch
+    /// with [`SendDatagramError::TooLarge`] if one exceeds the largest datagram at that poll.
+    pub fn queue_datagrams(&self, datagrams: &[Bytes]) -> Result<usize, SendDatagramError> {
+        let mut o = self.0.shared.outbox.lock().unwrap();
+        if let Some(e) = &o.lost {
+            return Err(SendDatagramError::ConnectionLost(e.clone()));
+        }
+        if o.polled && datagrams.iter().any(|d| d.len() > o.max_size) {
+            return Err(SendDatagramError::TooLarge);
+        }
+        let was_empty = o.queue.is_empty();
+        let mut n = 0;
+        for d in datagrams {
+            let size = d.len() + Outbox::OVERHEAD;
+            if o.bytes + size > o.space {
+                o.blocked = true;
+                break;
+            }
+            o.bytes += size;
+            o.queue.push(d.clone());
+            n += 1;
+        }
+        // The driver republishes its room when woken: a refused sender wakes it too.
+        let waker = (was_empty && (n > 0 || o.blocked))
+            .then(|| o.waker.take())
+            .flatten();
+        drop(o);
+        if let Some(w) = waker {
+            w.wake();
+        }
+        Ok(n)
+    }
+
+    /// Like [`Self::queue_datagrams`], but ahead of everything queued that way, also when that
+    /// is full: for the few packets that should not wait behind a bulk transfer.
+    ///
+    /// Takes all of `datagrams` or, without room (64 KB past the send buffer), none.
+    pub fn queue_first(&self, datagrams: &[Bytes]) -> bool {
+        let mut o = self.0.shared.outbox.lock().unwrap();
+        let bytes = datagrams.iter().map(|d| d.len() + Outbox::OVERHEAD).sum();
+        if o.lost.is_some()
+            || o.first_space < bytes
+            || datagrams.iter().any(|d| d.len() > o.max_size)
+        {
+            return false;
+        }
+        o.first_space -= bytes;
+        o.first.extend_from_slice(datagrams);
+        let waker = o.waker.take();
+        drop(o);
+        if let Some(w) = waker {
+            w.wake();
+        }
+        true
+    }
+
+    /// The outgoing datagram buffer's size at the driver's last poll, see
+    /// [`TransportConfig::datagram_send_buffer_delay`](crate::TransportConfig::datagram_send_buffer_delay)
+    pub fn datagram_send_buffer_capacity(&self) -> usize {
+        self.0.shared.outbox.lock().unwrap().capacity
+    }
+
+    /// The largest datagram [`Self::queue_datagrams`] takes, as of the driver's last poll; None
+    /// before its first
+    pub fn queue_datagrams_max_size(&self) -> Option<usize> {
+        let o = self.0.shared.outbox.lock().unwrap();
+        o.polled.then_some(o.max_size)
+    }
+
+    /// The usable paths' congestion windows, summed, at the driver's last poll, see
+    /// [`proto::Datagrams::paths_window`]
+    pub fn paths_window(&self) -> usize {
+        self.0.shared.outbox.lock().unwrap().paths_window
+    }
+
+    /// How long packets wait in the network, at the driver's last poll, see
+    /// [`proto::Datagrams::paths_delay`]
+    pub fn paths_delay(&self) -> (Duration, Duration) {
+        self.0.shared.outbox.lock().unwrap().paths_delay
+    }
+
+    /// The available paths' lowest minimum RTT and highest RTT, while all of them have room, at
+    /// the driver's last poll, see [`proto::Datagrams::spare_paths_rtt`]
+    pub fn spare_paths_rtt(&self) -> Option<(Duration, Duration)> {
+        self.0.shared.outbox.lock().unwrap().spare_paths_rtt
+    }
+
+    /// Resolves once [`Self::queue_datagrams`] has room again after taking fewer datagrams than
+    /// offered, or the connection is lost.
+    pub async fn outbox_room(&self) {
+        let notified = self.0.shared.datagrams_unblocked.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let o = self.0.shared.outbox.lock().unwrap();
+            if !o.blocked || o.lost.is_some() {
+                return;
+            }
+        }
+        notified.await;
+    }
+
     /// Bytes available in the outgoing datagram buffer
     ///
     /// When greater than zero, calling [`send_datagram()`](Self::send_datagram) with a datagram of
@@ -1266,7 +1378,17 @@ impl Future for ReadDatagram<'_> {
     type Output = Result<Bytes, ConnectionError>;
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
+        let mut one = [Bytes::new()];
+        if this.conn.shared.inbox.lock().unwrap().take(&mut one) == 1 {
+            let [x] = one;
+            return Poll::Ready(Ok(x));
+        }
         let mut state = this.conn.lock_without_waking("ReadDatagram::poll");
+        // Again under the connection lock, which the driver fills the inbox under.
+        if this.conn.shared.inbox.lock().unwrap().take(&mut one) == 1 {
+            let [x] = one;
+            return Poll::Ready(Ok(x));
+        }
         // Check for buffered datagrams before checking `state.error` so that already-received
         // datagrams, which are necessarily finite, can be drained from a closed connection.
         if let Some(x) = state.inner.datagrams().recv() {
@@ -1306,7 +1428,16 @@ impl Future for ReadManyDatagrams<'_, '_> {
         if this.out.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        let n = this.conn.shared.inbox.lock().unwrap().take(this.out);
+        if n > 0 {
+            return Poll::Ready(Ok(n));
+        }
         let mut state = this.conn.lock_without_waking("ReadManyDatagrams::poll");
+        // Again under the connection lock, which the driver fills the inbox under.
+        let n = this.conn.shared.inbox.lock().unwrap().take(this.out);
+        if n > 0 {
+            return Poll::Ready(Ok(n));
+        }
         // Drain everything currently buffered in one lock hold. Check for buffered
         // datagrams before `state.error` so a closed connection can still be drained
         // of its finite in-flight datagrams (same ordering as `ReadDatagram`).
@@ -1607,14 +1738,74 @@ pub(crate) struct Shared {
     stream_incoming: [Notify; 2],
     datagram_received: Notify,
     datagrams_unblocked: Notify,
+    /// Datagrams [`Connection::queue_datagrams`] hands to the driver
+    outbox: std::sync::Mutex<Outbox>,
+    /// Received datagrams the driver hands to the readers
+    inbox: std::sync::Mutex<Inbox>,
     closed: Notify,
     connected: Notify,
     /// Number of live handles that can be used to initiate or handle I/O; excludes the driver
     ref_count: AtomicUsize,
 }
 
+/// Received datagrams, read without the connection lock: the driver holds it for whole rounds,
+/// and a reader waiting for it took a third of a 5 Gbit/s receiver's thread.
+#[derive(Debug, Default)]
+pub(crate) struct Inbox {
+    queue: std::collections::VecDeque<Bytes>,
+    bytes: usize,
+}
+
+/// What the inbox holds at most; past it, datagrams wait in noq's receive buffer, which drops
+/// the oldest when full, and readers take them from there.
+const INBOX_BYTES: usize = 2 << 20;
+
+impl Inbox {
+    fn take(&mut self, out: &mut [Bytes]) -> usize {
+        let n = out.len().min(self.queue.len());
+        for (o, d) in out.iter_mut().zip(self.queue.drain(..n)) {
+            self.bytes -= d.len();
+            *o = d;
+        }
+        n
+    }
+}
+
+/// Datagrams handed to the driver without the connection lock, and what the driver published
+/// at its last poll to size them.
+#[derive(Debug, Default)]
+pub(crate) struct Outbox {
+    queue: Vec<Bytes>,
+    /// Bytes of `queue`, counted as the send buffer counts them
+    bytes: usize,
+    /// Datagrams that go before all others, see [`Connection::queue_first`], and their room
+    first: Vec<Bytes>,
+    first_space: usize,
+    /// Room in the send buffer, and the largest datagram, at the driver's last poll
+    space: usize,
+    max_size: usize,
+    capacity: usize,
+    paths_window: usize,
+    paths_delay: (Duration, Duration),
+    spare_paths_rtt: Option<(Duration, Duration)>,
+    /// Whether the driver has published `space` and `max_size` yet
+    polled: bool,
+    /// A sender was refused: notify `datagrams_unblocked` once a quarter of the buffer is free
+    blocked: bool,
+    /// The driver's waker while it waits with an empty outbox
+    waker: Option<Waker>,
+    lost: Option<ConnectionError>,
+}
+
+impl Outbox {
+    /// Bookkeeping per datagram, as the send buffer's `DatagramBuffer::OVERHEAD` (a `Bytes`)
+    const OVERHEAD: usize = size_of::<Bytes>();
+}
+
 pub(crate) struct State {
     pub(crate) inner: proto::Connection,
+    /// Emptied outbox queue kept for its allocation, swapped in at each drain
+    outbox_spare: Vec<Bytes>,
     driver: Option<Waker>,
     handle: ConnectionHandle,
     on_handshake_data: Option<oneshot::Sender<()>>,
@@ -1709,6 +1900,7 @@ impl State {
             observed_external_addr: watch::Sender::new(None),
             nat_traversal_updates: tokio::sync::broadcast::channel(32).0,
             on_closed: Vec::new(),
+            outbox_spare: Vec::new(),
             final_path_stats: Default::default(),
             path_refs: Default::default(),
         }
@@ -1884,9 +2076,8 @@ impl State {
                 Stream(StreamEvent::Opened { dir: Dir::Bi }) => {
                     shared.stream_incoming[Dir::Bi as usize].notify_waiters();
                 }
-                DatagramReceived => {
-                    shared.datagram_received.notify_waiters();
-                }
+                // The driver's `fill_inbox`, right after this, wakes the readers.
+                DatagramReceived => {}
                 DatagramsUnblocked => {
                     shared.datagrams_unblocked.notify_waiters();
                 }
@@ -2003,6 +2194,99 @@ impl State {
         true
     }
 
+    /// Moves what [`Connection::queue_datagrams`] handed over into the send buffer, in order.
+    /// Moves received datagrams to the inbox, up to [`INBOX_BYTES`], and wakes the readers.
+    fn fill_inbox(&mut self, shared: &Shared) {
+        let mut moved = false;
+        {
+            let mut inbox = shared.inbox.lock().unwrap();
+            while inbox.bytes < INBOX_BYTES {
+                let Some(d) = self.inner.datagrams().recv() else {
+                    break;
+                };
+                inbox.bytes += d.len();
+                inbox.queue.push_back(d);
+                moved = true;
+            }
+        }
+        if moved {
+            shared.datagram_received.notify_waiters();
+        }
+    }
+
+    fn drain_outbox(&mut self, shared: &Shared) {
+        let mut batch = std::mem::take(&mut self.outbox_spare);
+        {
+            let mut o = shared.outbox.lock().unwrap();
+            if !o.first.is_empty() {
+                self.inner.datagrams().send_first(o.first.drain(..));
+            }
+            if o.queue.is_empty() {
+                self.outbox_spare = batch;
+                return;
+            }
+            std::mem::swap(&mut o.queue, &mut batch);
+            o.bytes = 0;
+        }
+        let mut datagrams = self.inner.datagrams();
+        let max = datagrams.max_size().unwrap_or(0);
+        // The path MTU shrank since the sender checked: as noq's own sends, too large is lost.
+        batch.retain(|d| d.len() <= max);
+        let mut sent = 0;
+        while sent < batch.len() {
+            match datagrams.send_many_on(None, &batch[sent..], false) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => sent += n,
+            }
+        }
+        if sent < batch.len() {
+            // The buffer shrank since the room was published: the rest goes first next poll.
+            let mut o = shared.outbox.lock().unwrap();
+            let later = std::mem::take(&mut o.queue);
+            o.queue.extend(batch.drain(sent..));
+            o.queue.extend(later);
+            o.bytes = o.queue.iter().map(|d| d.len() + Outbox::OVERHEAD).sum();
+        }
+        batch.clear();
+        self.outbox_spare = batch;
+    }
+
+    /// Publishes the send buffer's room for [`Connection::queue_datagrams`], tells a refused
+    /// sender once a quarter of it is free, and leaves `waker` for the next datagram. Returns
+    /// whether datagrams came in since [`Self::drain_outbox`]: the driver polls again.
+    fn publish_outbox(&mut self, shared: &Shared, waker: Option<&Waker>) -> bool {
+        let datagrams = self.inner.datagrams();
+        let (space, cap) = (
+            datagrams.send_buffer_space(),
+            datagrams.send_buffer_capacity(),
+        );
+        let window = datagrams.paths_window();
+        let paths_delay = datagrams.paths_delay();
+        let spare = datagrams.spare_paths_rtt();
+        let first_space = datagrams.first_space();
+        let max_size = datagrams.max_size().unwrap_or(0);
+        let mut o = shared.outbox.lock().unwrap();
+        (o.space, o.max_size, o.capacity, o.polled) = (space, max_size, cap, true);
+        let first: usize = o.first.iter().map(|d| d.len() + Outbox::OVERHEAD).sum();
+        o.first_space = first_space.saturating_sub(first);
+        o.paths_window = window;
+        o.paths_delay = paths_delay;
+        o.spare_paths_rtt = spare;
+        let unblock = o.blocked && space.saturating_sub(o.bytes) >= cap / 4;
+        if unblock {
+            o.blocked = false;
+        }
+        let pending = !o.queue.is_empty() || !o.first.is_empty();
+        if !pending && let Some(w) = waker {
+            o.waker = Some(w.clone());
+        }
+        drop(o);
+        if unblock {
+            shared.datagrams_unblocked.notify_waiters();
+        }
+        pending
+    }
+
     /// Wake up a blocked `Driver` task to process I/O
     pub(crate) fn wake(&mut self) {
         if let Some(x) = self.driver.take() {
@@ -2013,6 +2297,7 @@ impl State {
     /// Used to wake up all blocked futures when the connection becomes closed for any reason
     fn terminate(&mut self, reason: ConnectionError, shared: &Shared) {
         self.error = Some(reason.clone());
+        shared.outbox.lock().unwrap().lost = Some(reason.clone());
         if let Some(x) = self.on_handshake_data.take() {
             let _ = x.send(());
         }

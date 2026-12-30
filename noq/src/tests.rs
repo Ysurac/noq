@@ -929,6 +929,94 @@ async fn two_datagram_readers() {
 }
 
 #[tokio::test]
+async fn queued_datagrams_arrive_in_order_past_a_full_buffer() {
+    let _guard = subscribe();
+    let endpoint = endpoint();
+    let (client, server) = tokio::join!(
+        endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { endpoint.accept().await.unwrap().await }
+    );
+    let (client, server) = (client.unwrap(), server.unwrap());
+    // 2 MB: more than the send buffer holds, so the sender waits for room on the way.
+    const N: u32 = 2000;
+    let all: Vec<Bytes> = (0..N)
+        .map(|i| {
+            let mut d = vec![0u8; 1000];
+            d[..4].copy_from_slice(&i.to_be_bytes());
+            d.into()
+        })
+        .collect();
+    let send = async {
+        let (mut at, mut waits) = (0, 0);
+        while at < all.len() {
+            let n = client.queue_datagrams(&all[at..]).unwrap();
+            at += n;
+            if at < all.len() {
+                waits += 1;
+                client.outbox_room().await;
+            }
+        }
+        waits
+    };
+    // Datagrams are unreliable and loopback drops some at this rate: what arrives is in order.
+    // Read in batches, as a tunnel does: from the inbox, and from noq's buffer once it is full.
+    let recv = async {
+        let mut last = None;
+        let mut buf = vec![Bytes::new(); 64];
+        while let Ok(Ok(n)) = tokio::time::timeout(
+            Duration::from_millis(500),
+            server.read_many_datagrams(&mut buf),
+        )
+        .await
+        {
+            for d in &buf[..n] {
+                let i = u32::from_be_bytes(d[..4].try_into().unwrap());
+                assert!(last.is_none_or(|l| i > l), "in order: {i} after {last:?}");
+                last = Some(i);
+            }
+        }
+    };
+    let (waits, ()) = tokio::join!(send, recv);
+    assert!(waits > 0, "the buffer filled at least once");
+    // Every queued datagram left the client: the outbox lost none.
+    assert_eq!(client.stats().frame_tx.datagram, u64::from(N));
+}
+
+/// A datagram queued first arrives ahead of a buffer's worth queued before it, and is taken with
+/// the buffer full, up to a limit.
+#[tokio::test]
+async fn a_first_datagram_overtakes_a_full_buffer() {
+    let _guard = subscribe();
+    let endpoint = endpoint();
+    let (client, server) = tokio::join!(
+        endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { endpoint.accept().await.unwrap().await }
+    );
+    let (client, server) = (client.unwrap(), server.unwrap());
+    let bulk = vec![Bytes::from(vec![0u8; 1000]); 5000];
+    // No await in between: the driver has not run, so all of it waits.
+    while client.queue_datagrams(&bulk[..1]).unwrap() == 0 {
+        client.outbox_room().await;
+    }
+    let n = client.queue_datagrams(&bulk).unwrap();
+    assert!((100..bulk.len()).contains(&n), "{n} fill the buffer");
+    let mut taken = 0;
+    while client.queue_first(&[Bytes::from(vec![1u8; 1000])]) {
+        taken += 1;
+    }
+    assert!(taken > 0 && taken < bulk.len(), "{taken}");
+    let mut before = 0;
+    while server.read_datagram().await.unwrap()[0] == 0 {
+        before += 1;
+    }
+    assert!(before < n / 2, "{before} of {n} bulk datagrams came first");
+}
+
+#[tokio::test]
 async fn send_thread_seals_and_sends_everything() {
     let _guard = subscribe();
     let threads = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
