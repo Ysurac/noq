@@ -144,19 +144,24 @@ impl PacketSpace {
     ///
     /// [`Connection::can_send_1rtt`]: super::Connection::can_send_1rtt
     /// [`Connection::space_can_send`]: super::Connection::space_can_send
-    pub(super) fn can_send(&self, path_id: PathId, streams: &StreamsState) -> SendableFrames {
-        let acks = self
-            .number_spaces
-            .values()
-            .any(|pns| pns.pending_acks.can_send());
-        let probing_frames = self
-            .number_spaces
-            .get(&path_id)
-            .is_some_and(|s| !s.pending_path_responses.is_empty());
-        let space_specific = self
-            .number_spaces
-            .get(&path_id)
-            .is_some_and(|s| s.pending_ping || s.pending_immediate_ack);
+    ///
+    /// `all_acks`: whether `acks` scans every path's ACKs. A multipath caller decides which
+    /// ACKs a path carries itself, and at 24 paths the scan on each packet built was a
+    /// measurable share of the sender's CPU.
+    pub(super) fn can_send(
+        &self,
+        path_id: PathId,
+        streams: &StreamsState,
+        all_acks: bool,
+    ) -> SendableFrames {
+        let acks = all_acks
+            && self
+                .number_spaces
+                .values()
+                .any(|pns| pns.pending_acks.can_send());
+        let own = self.number_spaces.get(&path_id);
+        let probing_frames = own.is_some_and(|s| !s.pending_path_responses.is_empty());
+        let space_specific = own.is_some_and(|s| s.pending_ping || s.pending_immediate_ack);
         let other = !self.pending.is_empty(streams);
         SendableFrames {
             acks,

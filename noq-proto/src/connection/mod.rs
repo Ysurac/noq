@@ -281,6 +281,9 @@ pub struct Connection {
     loss_timer_sent_at: Option<(Instant, PathId)>,
     /// The scheduler's view of the paths, kept to reuse its allocation
     path_views: Vec<PathView>,
+    /// The paths that cannot send their own ACKs, set at the start of each
+    /// [`Self::poll_transmit`] (see [`Self::acks_carried_by`])
+    no_own_acks: Vec<PathId>,
     /// Path level statistics.
     path_stats: PathStatsMap,
     /// Accumulated stats of all discarded paths.
@@ -462,6 +465,7 @@ impl Connection {
             idle_reset_at: None,
             loss_timer_sent_at: None,
             path_views: Vec::new(),
+            no_own_acks: Vec::new(),
             seals: config.send_thread.is_some().then(Seals::default),
             config,
             remote_cids: FxHashMap::from_iter([(PathId::ZERO, CidQueue::new(remote_cid))]),
@@ -1200,6 +1204,18 @@ impl Connection {
 
         self.assign_datagrams(now);
 
+        // Scheduling info is static for this call: one path scan, not one per path.
+        let spaces = self.validated_spaces();
+        let mut no_own_acks = core::mem::take(&mut self.no_own_acks);
+        no_own_acks.clear();
+        if self.is_multipath_negotiated() {
+            no_own_acks.extend(self.paths.keys().copied().filter(|&id| {
+                let info = self.scheduling_info_with(id, spaces);
+                !(info.can_send_data && info.status_allows_data && !info.is_abandoned)
+            }));
+        }
+        self.no_own_acks = no_own_acks;
+
         let mut next_path_id = self.paths.first_entry().map(|e| *e.key());
         while let Some(path_id) = next_path_id {
             if !connection_close_pending
@@ -1212,7 +1228,7 @@ impl Connection {
                 return Some(transmit);
             }
 
-            let info = self.scheduling_info(path_id);
+            let info = self.scheduling_info_with(path_id, spaces);
             let transmit = self.poll_transmit_on_path(
                 now,
                 buf,
@@ -1279,6 +1295,26 @@ impl Connection {
         None
     }
 
+    /// The path scan of [`Self::scheduling_info_with`], which callers asking for many paths do
+    /// once: (a validated space with status Available, which is preferred for
+    /// SpaceKind::Data frames; a validated space, which is able to send them).
+    fn validated_spaces(&self) -> (bool, bool) {
+        let mut found = (false, false);
+        for (path_id, path) in &self.paths {
+            if self.remote_cids.contains_key(path_id)
+                && !self.abandoned_paths.contains(path_id)
+                && path.data.validated
+            {
+                found.1 = true;
+                if path.data.local_status() == PathStatus::Available {
+                    found.0 = true;
+                    break;
+                }
+            }
+        }
+        found
+    }
+
     /// Computes the packet scheduling information for this path.
     ///
     /// While this information is only returned for a single path, it is important to know
@@ -1296,22 +1332,13 @@ impl Connection {
     /// so many other functions we have. But this is the only one to document this in its
     /// doc comment. Maybe that should change. Eventually we'll refactor things for this
     /// panic to go away.
-    fn scheduling_info(&self, path_id: PathId) -> PathSchedulingInfo {
-        // Such a space is preferred for SpaceKind::Data frames.
-        let have_validated_status_available_space = self.paths.iter().any(|(path_id, path)| {
-            self.remote_cids.contains_key(path_id)
-                && !self.abandoned_paths.contains(path_id)
-                && path.data.validated
-                && path.data.local_status() == PathStatus::Available
-        });
-
-        // Such a space is able to send SpaceKind::Data frames.
-        let have_validated_space = self.paths.iter().any(|(path_id, path)| {
-            self.remote_cids.contains_key(path_id)
-                && !self.abandoned_paths.contains(path_id)
-                && path.data.validated
-        });
-
+    ///
+    /// The last argument is [`Self::validated_spaces`], computed once per `poll_transmit`.
+    fn scheduling_info_with(
+        &self,
+        path_id: PathId,
+        (have_validated_status_available_space, have_validated_space): (bool, bool),
+    ) -> PathSchedulingInfo {
         let is_handshaking = self.is_handshaking();
         let has_cids = self.remote_cids.contains_key(&path_id);
         let is_abandoned = self.abandoned_paths.contains(&path_id);
@@ -2350,6 +2377,7 @@ impl Connection {
         packet_size: usize,
         connection_close_pending: bool,
     ) -> SendableFrames {
+        let multipath_acks = space_id == SpaceId::Data && self.is_multipath_negotiated();
         let space = &mut self.spaces[space_id];
         let space_has_crypto = self.crypto_state.has_keys(space_id.encryption_level());
 
@@ -2362,7 +2390,7 @@ impl Connection {
             return SendableFrames::empty();
         }
 
-        let mut can_send = space.can_send(path_id, &self.streams);
+        let mut can_send = space.can_send(path_id, &self.streams, !multipath_acks);
 
         // Check for 1RTT space.
         if space_id == SpaceId::Data {
@@ -2379,11 +2407,11 @@ impl Connection {
 
         can_send.close = connection_close_pending && space_has_crypto;
 
-        if space_id == SpaceId::Data && self.is_multipath_negotiated() {
-            let elsewhere = self.acks_carried_by(path_id);
-            can_send.acks = (self.spaces[space_id].number_spaces.iter()).any(|(id, pns)| {
-                pns.pending_acks.can_send() && (*id == path_id || elsewhere.contains(id))
-            });
+        if multipath_acks {
+            let pns = &self.spaces[space_id].number_spaces;
+            let pending = |id: &PathId| pns.get(id).is_some_and(|p| p.pending_acks.can_send());
+            // acks_carried_by only lists paths with ACKs pending.
+            can_send.acks = pending(&path_id) || !self.acks_carried_by(path_id).is_empty();
         }
 
         can_send
@@ -2403,12 +2431,10 @@ impl Connection {
             (self.spaces[SpaceId::Data].number_spaces.get(id))
                 .is_some_and(|pns| pns.pending_acks.can_send())
         };
-        (self.paths.keys())
+        // Usually empty: a scan of every path here, per polled path, was most of a
+        // 24-path connection's send time.
+        (self.no_own_acks.iter())
             .filter(|&&id| id != path_id && pending(&id))
-            .filter(|&&id| {
-                let info = self.scheduling_info(id);
-                !(info.can_send_data && info.status_allows_data && !info.is_abandoned)
-            })
             .copied()
             .collect()
     }
@@ -6525,7 +6551,24 @@ impl Connection {
             && scheduling_info.status_allows_data
         {
             let own = path_id;
-            for (path_id, pns) in space.number_spaces.iter_mut().filter(|(id, pns)| {
+            // Usually the path carries its own ACKs only: no scan of every path's per packet.
+            let only_own = ack_elsewhere
+                .is_empty()
+                .then(|| space.number_spaces.get_mut(&own));
+            let mut scan;
+            let mut single;
+            let carried: &mut dyn Iterator<Item = (&PathId, &mut PacketNumberSpace)> =
+                match only_own {
+                    Some(pns) => {
+                        single = pns.map(|pns| (&own, pns)).into_iter();
+                        &mut single
+                    }
+                    None => {
+                        scan = space.number_spaces.iter_mut();
+                        &mut scan
+                    }
+                };
+            for (path_id, pns) in carried.filter(|(id, pns)| {
                 pns.pending_acks.can_send() && (**id == own || ack_elsewhere.contains(id))
             }) {
                 Self::populate_acks(
@@ -6853,14 +6896,19 @@ impl Connection {
         }
 
         // NEW_CONNECTION_ID
-        let cid_len = self
-            .local_cid_state
-            .values()
-            .map(|cid_state| cid_state.cid_len())
-            .max()
-            .expect("some local CID state must exist");
-        let new_cid_size_bound =
-            frame::NewConnectionId::size_bound(is_multipath_negotiated, cid_len);
+        // Only with a NEW_CONNECTION_ID queued: the max is a scan of every path's CID state.
+        let new_cid_size_bound = match space.pending.new_cids.is_empty() {
+            true => 0,
+            false => {
+                let cid_len = self
+                    .local_cid_state
+                    .values()
+                    .map(|cid_state| cid_state.cid_len())
+                    .max()
+                    .expect("some local CID state must exist");
+                frame::NewConnectionId::size_bound(is_multipath_negotiated, cid_len)
+            }
+        };
         while !scheduling_info.is_abandoned
             && scheduling_info.can_send_data
             && scheduling_info.status_allows_data
@@ -7609,7 +7657,7 @@ impl Connection {
     /// picked path has cwnd room for what it already holds; each path then drains its own
     /// queue at its own pace.
     fn assign_datagrams(&mut self, now: Instant) {
-        if !self.scheduling() {
+        if !self.scheduling() || self.datagrams.outgoing.head().is_none() {
             return;
         }
         // A path added since may carry less than the queued datagrams were sized for.
