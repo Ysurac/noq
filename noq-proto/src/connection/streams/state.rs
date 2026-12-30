@@ -630,9 +630,13 @@ impl StreamsState {
             return;
         }
         let id = frame.id;
-        self.unacked_data -= frame.offsets.end - frame.offsets.start;
         let was_pending = stream.is_pending();
-        if !stream.ack(frame) {
+        // Not the frame's length: with reinjection the same bytes are ACKed on two paths, and the
+        // count went below zero, a send window that looked full for ever.
+        let before = stream.pending.unacked();
+        let finished = stream.ack(frame);
+        self.unacked_data -= before - stream.pending.unacked();
+        if !finished {
             // The stream is unfinished or may still need retransmits
             return;
         }

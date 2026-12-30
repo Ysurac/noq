@@ -1569,6 +1569,20 @@ fn reinjection_idle_copies_onto_the_other_path() -> TestResult {
     Ok(())
 }
 
+/// The same bytes ACKed twice, on both paths, count once: the send window stayed full for ever.
+#[test]
+fn reinjection_copies_free_the_send_window_once() -> TestResult {
+    let _guard = subscribe();
+    let (mut pair, _) = reinjection_pair(crate::Reinjection::Idle)?;
+    let stream = pair.streams(Client).open(Dir::Uni).unwrap();
+    for _ in 0..3 {
+        assert_eq!(pair.send_stream(Client, stream).write(&[7; 5000])?, 5000);
+        pair.drive();
+    }
+    assert!(reinjected(&mut pair) > 0);
+    Ok(())
+}
+
 /// Datagrams sent more often than the PTO still get a dead path noticed.
 #[test]
 fn light_traffic_does_not_hide_a_dead_path() -> TestResult {

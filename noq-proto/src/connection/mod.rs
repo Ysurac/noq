@@ -7524,8 +7524,9 @@ impl Connection {
     /// or with `all` every one. Each packet is looked at once. Returns whether it queued any.
     ///
     /// shortcut: xquic also reinjects right after sending on a path of a lower perf class;
-    /// noq has no perf classes, so only the deadline and idle triggers exist. Upgrade with
-    /// path perf classes in the datagram scheduler.
+    /// only the deadline and idle triggers exist here, as noq has no perf classes (omr-qvpn's
+    /// scheduler has, for backup and rap). Upgrade by passing them in if stream data stalls on
+    /// a bad path until the deadline.
     fn collect_reinjections(&mut self, now: Instant, all: bool) -> bool {
         let usable = |id: &PathId, p: &PathState| {
             self.remote_cids.contains_key(id)
