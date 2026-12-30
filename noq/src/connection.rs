@@ -266,11 +266,14 @@ impl Future for ConnectionDriver {
         let span = debug_span!("drive", id = conn.handle.0);
         let _guard = span.enter();
 
-        if let Err(e) = conn.process_conn_events(&self.0.shared, cx) {
-            conn.terminate(e, &self.0.shared);
-            return Poll::Ready(Ok(()));
-        }
-        let mut keep_going = conn.drive_transmit(cx)?;
+        let more_events = match conn.process_conn_events(&self.0.shared, cx) {
+            Ok(more) => more,
+            Err(e) => {
+                conn.terminate(e, &self.0.shared);
+                return Poll::Ready(Ok(()));
+            }
+        };
+        let mut keep_going = conn.drive_transmit(cx)? | more_events;
         // If a timer expires, there might be more to transmit. When we transmit something, we
         // might need to reset a timer. Hence, we must loop until neither happens.
         keep_going |= conn.drive_timer(cx);
@@ -1783,12 +1786,16 @@ impl State {
         }
     }
 
+    /// Handles received packets and other events, for [`EVENTS_TIME_BOUND`] at most. Returns
+    /// whether there may be more.
+    ///
     /// If this returns `Err`, the endpoint is dead, so the driver should exit immediately.
     fn process_conn_events(
         &mut self,
         shared: &Shared,
         cx: &mut Context<'_>,
-    ) -> Result<(), ConnectionError> {
+    ) -> Result<bool, ConnectionError> {
+        let end = self.runtime.now() + EVENTS_TIME_BOUND;
         loop {
             match self.conn_events.poll_recv(cx) {
                 Poll::Ready(Some(ConnectionEvent::Rebind(sender))) => {
@@ -1820,8 +1827,11 @@ impl State {
                     )));
                 }
                 Poll::Pending => {
-                    return Ok(());
+                    return Ok(false);
                 }
+            }
+            if self.runtime.now() >= end {
+                return Ok(true);
             }
         }
     }
@@ -2133,6 +2143,11 @@ pub enum SendDatagramError {
     ConnectionLost(#[from] ConnectionError),
 }
 
+/// How long the driver handles received packets before it sends, and passes on what it received.
+/// An endpoint on another thread adds more meanwhile: until the queue was empty, a ping beside a
+/// download waited up to 120 ms on a router with 2 busy CPUs.
+const EVENTS_TIME_BOUND: Duration = Duration::from_millis(1);
+
 /// The maximum amount of datagrams which will be produced in a single `drive_transmit` call
 ///
 /// This limits the amount of CPU resources consumed by datagram generation,
@@ -2153,3 +2168,38 @@ const MAX_TRANSMIT_SEGMENTS: NonZeroUsize = NonZeroUsize::new(44).expect("known"
 
 /// Largest UDP payload a GSO batch may add up to
 const GSO_MAX_BYTES: usize = 65000;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With more events than one pass may take, the driver gets its turn to send in between.
+    #[tokio::test]
+    async fn a_flood_of_events_is_handled_in_passes() {
+        let endpoint = crate::tests::endpoint();
+        let (client, server) = tokio::join!(
+            endpoint
+                .connect(endpoint.local_addr().unwrap(), "localhost")
+                .unwrap(),
+            async { endpoint.accept().await.unwrap().await }
+        );
+        let (client, _server) = (client.unwrap(), server.unwrap());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut conn = client.0.lock_without_waking("test");
+        conn.conn_events = rx;
+        let flood = 1_000_000;
+        for _ in 0..flood {
+            tx.send(ConnectionEvent::ProtoBatch(Vec::new())).unwrap();
+        }
+        let shared = &client.0.shared;
+        // Without tokio's budget, which also ends a pass, but only after 128 batches
+        tokio::task::coop::unconstrained(std::future::poll_fn(|cx| {
+            let more = conn.process_conn_events(shared, cx).unwrap();
+            assert!(more, "one pass took all {flood}");
+            while conn.process_conn_events(shared, cx).unwrap() {}
+            Poll::Ready(())
+        }))
+        .await;
+        assert!(conn.conn_events.is_empty());
+    }
+}
