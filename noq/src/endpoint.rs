@@ -957,6 +957,10 @@ impl RecvState {
             // exactly BATCH_SIZE times.
             std::array::from_fn(|_| bufs.next().expect("BATCH_SIZE elements"))
         };
+        // Consecutive datagrams for one connection go over its channel at once, across
+        // receive calls: one handoff per pass over the socket, not per call (a call returns
+        // one path socket's datagrams), so the connection wakes for more at a time.
+        let mut batch: Option<(ConnectionHandle, Vec<proto::ConnectionEvent>)> = None;
         loop {
             match socket.poll_recv(cx, &mut iovs, &mut metas) {
                 Poll::Ready(Ok(msgs)) => {
@@ -974,8 +978,6 @@ impl RecvState {
                     for (meta, buf) in metas.iter().zip(iovs.iter()).take(msgs) {
                         self.datagrams.extend_from_slice(&buf[..meta.len]);
                     }
-                    // Consecutive datagrams for one connection go over its channel at once.
-                    let mut batch: Option<(ConnectionHandle, Vec<proto::ConnectionEvent>)> = None;
                     for meta in metas.iter().take(msgs) {
                         let mut data = self.datagrams.split_to(meta.len);
                         while !data.is_empty() {
@@ -1018,9 +1020,9 @@ impl RecvState {
                             }
                         }
                     }
-                    flush_batch(&mut self.connections.senders, batch);
                 }
                 Poll::Pending => {
+                    flush_batch(&mut self.connections.senders, batch);
                     return Ok(PollProgress {
                         received_connection_packet,
                         keep_going: false,
@@ -1039,10 +1041,12 @@ impl RecvState {
                     continue;
                 }
                 Poll::Ready(Err(e)) => {
+                    flush_batch(&mut self.connections.senders, batch);
                     return Err(e);
                 }
             }
             if !self.recv_limiter.allow_work(|| runtime.now()) {
+                flush_batch(&mut self.connections.senders, batch);
                 return Ok(PollProgress {
                     received_connection_packet,
                     keep_going: true,
